@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"herdlite/internal/runtimes"
 )
 
 func TestProjectForWorkingDirectoryFindsLinkedParent(t *testing.T) {
@@ -429,31 +431,31 @@ func TestRustProjectMigratesLegacySchemaAndIsNotAPHPProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Reproduce opening a database from before Rust support.
-	db, err := store.open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec("ALTER TABLE projects DROP COLUMN rust_binary"); err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	db.Close()
 	rust := t.TempDir()
 	if err := os.WriteFile(filepath.Join(rust, "Cargo.toml"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	binary := filepath.Join(rust, "server")
-	project, err := store.AddProjectWithOptions(rust, ProjectOptions{Name: "rust", RustBinary: binary})
+	project, err := store.AddProjectWithOptions(rust, ProjectOptions{Name: "rust", Runtime: runtimes.Rust, HTTPBinary: binary})
 	if err != nil {
 		t.Fatal(err)
 	}
-	persisted, ok, err := store.RustProjectByDomain(project.Domain)
-	if err != nil || !ok || persisted.RustBinary != binary || persisted.PHPVersion != "" {
+	// Simulate the PHP/Rust layout used by installed builds before remake.
+	db, err := store.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("ALTER TABLE projects RENAME COLUMN http_binary TO rust_binary; ALTER TABLE projects DROP COLUMN runtime_id"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	persisted, ok, err := store.ManagedProjectByDomain(project.Domain)
+	if err != nil || !ok || persisted.HTTPBinary != binary || persisted.PHPVersion != "" {
 		t.Fatalf("rust project not persisted: %+v %v %v", persisted, ok, err)
 	}
 	persisted, ok, err = store.ProjectByPath(legacy.Path)
-	if err != nil || !ok || persisted.IsRust() || persisted.PHPVersion != legacy.PHPVersion {
+	if err != nil || !ok || persisted.IsManagedHTTP() || persisted.PHPVersion != legacy.PHPVersion {
 		t.Fatalf("legacy project changed: %+v %v %v", persisted, ok, err)
 	}
 	if _, err := store.SetProjectPHPVersion(project.Name, "8.5"); err == nil {
@@ -461,5 +463,37 @@ func TestRustProjectMigratesLegacySchemaAndIsNotAPHPProject(t *testing.T) {
 	}
 	if _, err := store.AddProjectWithOptions(laravelProject(t, "different"), ProjectOptions{Name: project.Name, PHPVersion: "8.5"}); err == nil {
 		t.Fatal("a PHP link must not replace a Rust site")
+	}
+}
+
+func TestMovePreservesGoRuntimeAndProvisionedResources(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "state.db"))
+	oldDir, newDir := t.TempDir(), t.TempDir()
+	for _, dir := range []string{oldDir, newDir} {
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module app\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	project, err := store.AddProjectWithOptions(oldDir, ProjectOptions{Name: "go-site", Runtime: runtimes.Go, HTTPBinary: filepath.Join(oldDir, "app")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordProjectResource(project, "go_site"); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := store.MoveProject(project, newDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved.Runtime != runtimes.Go || moved.Name != project.Name || moved.Domain != project.Domain || moved.Path != newDir {
+		t.Fatalf("move changed site identity: %+v", moved)
+	}
+	persisted, ok, err := store.ManagedProjectByDomain(project.Domain)
+	if err != nil || !ok || persisted.Path != newDir {
+		t.Fatalf("proxy did not see moved project: %+v, %v", persisted, err)
+	}
+	resources, err := store.ProjectResources()
+	if err != nil || len(resources) != 1 || resources[0].DatabaseName != "go_site" || !resources[0].Linked {
+		t.Fatalf("move changed site resources: %+v, %v", resources, err)
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
+
+	"herdlite/internal/runtimes"
 )
 
 type Store struct {
@@ -23,7 +25,8 @@ type Project struct {
 	Domain    string
 	Websocket WebsocketSettings
 
-	RustBinary string
+	Runtime    runtimes.ID
+	HTTPBinary string
 	PHPVersion string
 	NodeMode   string
 	Enabled    bool
@@ -45,10 +48,14 @@ type QueueSettings struct {
 	Force      bool   `json:"force"`
 }
 
-func (p Project) IsRust() bool { return p.RustBinary != "" }
+func (p Project) IsManagedHTTP() bool {
+	d, ok := runtimes.Lookup(p.Runtime)
+	return ok && d.Transport == runtimes.ManagedHTTP
+}
 
 type ProjectOptions struct {
-	RustBinary       string
+	Runtime          runtimes.ID
+	HTTPBinary       string
 	Name             string
 	Domain           string
 	PHPVersion       string
@@ -173,13 +180,17 @@ func (s *Store) projectWithOptions(projectPath string, opts ProjectOptions, pers
 		return Project{}, fmt.Errorf("%s is not a directory", absPath)
 	}
 
-	if persist && opts.RustBinary != "" && (!filepath.IsAbs(opts.RustBinary) || opts.PHPVersion != "" || opts.WebsocketEnabled) {
-		return Project{}, fmt.Errorf("Rust sites require an absolute executable path and no PHP or separate WebSocket runtime")
+	if opts.Runtime == "" {
+		opts.Runtime = runtimes.PHP
 	}
-	entry := filepath.Join(absPath, "public", "index.php")
-	if opts.RustBinary != "" {
-		entry = filepath.Join(absPath, "Cargo.toml")
+	d, ok := runtimes.Lookup(opts.Runtime)
+	if !ok {
+		return Project{}, fmt.Errorf("unknown runtime %q", opts.Runtime)
 	}
+	if d.Transport == runtimes.ManagedHTTP && ((persist && !filepath.IsAbs(opts.HTTPBinary)) || opts.PHPVersion != "" || opts.WebsocketEnabled) {
+		return Project{}, fmt.Errorf("managed HTTP sites require an absolute executable path and no PHP or separate WebSocket runtime")
+	}
+	entry := filepath.Join(absPath, d.Entrypoint)
 	if _, err := os.Stat(entry); err != nil {
 		return Project{}, fmt.Errorf("expected Laravel entrypoint at %s: %w", entry, err)
 	}
@@ -195,12 +206,12 @@ func (s *Store) projectWithOptions(projectPath string, opts ProjectOptions, pers
 		return Project{}, err
 	}
 	if found {
-		if existing.IsRust() != (opts.RustBinary != "") {
+		if existing.Runtime != opts.Runtime {
 			return Project{}, fmt.Errorf("unlink %s before changing its runtime", existing.Name)
 		}
 		changed := false
-		if opts.RustBinary != existing.RustBinary {
-			existing.RustBinary = opts.RustBinary
+		if opts.HTTPBinary != existing.HTTPBinary {
+			existing.HTTPBinary = opts.HTTPBinary
 			existing.UpdatedAt = time.Now().UTC()
 			changed = true
 		}
@@ -255,8 +266,8 @@ func (s *Store) projectWithOptions(projectPath string, opts ProjectOptions, pers
 			existing.UpdatedAt = time.Now().UTC()
 			changed = true
 		}
-		if existing.IsRust() {
-			if err := checkRustDomain(db, existing); err != nil {
+		if existing.IsManagedHTTP() {
+			if err := checkManagedDomain(db, existing); err != nil {
 				return Project{}, err
 			}
 			if other, ok, err := projectByName(db, existing.Name); err != nil {
@@ -291,7 +302,8 @@ func (s *Store) projectWithOptions(projectPath string, opts ProjectOptions, pers
 		Name:       name,
 		Path:       absPath,
 		Domain:     domain,
-		RustBinary: opts.RustBinary,
+		Runtime:    opts.Runtime,
+		HTTPBinary: opts.HTTPBinary,
 		PHPVersion: opts.PHPVersion,
 		NodeMode:   "nvmrc",
 		Websocket: WebsocketSettings{
@@ -306,11 +318,11 @@ func (s *Store) projectWithOptions(projectPath string, opts ProjectOptions, pers
 
 	if existing, found, err := projectByName(db, project.Name); err != nil {
 		return Project{}, err
-	} else if found && (project.IsRust() || existing.IsRust()) {
+	} else if found && (project.IsManagedHTTP() || existing.IsManagedHTTP()) {
 		return Project{}, fmt.Errorf("project name %s is already linked to %s", project.Name, existing.Path)
 	}
-	if project.IsRust() {
-		if err := checkRustDomain(db, project); err != nil {
+	if project.IsManagedHTTP() {
+		if err := checkManagedDomain(db, project); err != nil {
 			return Project{}, err
 		}
 	}
@@ -352,7 +364,7 @@ func (s *Store) ProjectByNameOrDomain(value string) (Project, bool, error) {
 	defer db.Close()
 
 	row := db.QueryRow(`
-		SELECT name, path, domain, php_version, rust_binary, node_mode, enabled,
+		SELECT name, path, domain, php_version, runtime_id, http_binary, node_mode, enabled,
 		       websocket_enabled, websocket_domain, websocket_port,
 		       created_at, updated_at
 		FROM projects
@@ -369,7 +381,7 @@ func (s *Store) ProjectByNameOrDomain(value string) (Project, bool, error) {
 	return project, true, nil
 }
 
-func checkRustDomain(db *sql.DB, project Project) error {
+func checkManagedDomain(db *sql.DB, project Project) error {
 	var path string
 	err := db.QueryRow(`SELECT path FROM projects WHERE domain = ? AND path <> ?`, project.Domain, project.Path).Scan(&path)
 	if err == nil {
@@ -381,43 +393,78 @@ func checkRustDomain(db *sql.DB, project Project) error {
 	return err
 }
 
-func (s *Store) RustProjectByDomain(domain string) (Project, bool, error) {
+func (s *Store) ManagedProjectByDomain(domain string) (Project, bool, error) {
 	db, err := s.open()
 	if err != nil {
 		return Project{}, false, err
 	}
 	defer db.Close()
 	project, err := scanProject(db.QueryRow(`
-		SELECT name, path, domain, php_version, rust_binary, node_mode, enabled,
+		SELECT name, path, domain, php_version, runtime_id, http_binary, node_mode, enabled,
 		       websocket_enabled, websocket_domain, websocket_port, created_at, updated_at
-		FROM projects WHERE domain = ? AND enabled = 1 AND rust_binary <> ''
+		FROM projects WHERE domain = ? AND enabled = 1
 	`, domain))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Project{}, false, nil
 	}
-	return project, err == nil, err
+	return project, err == nil && project.IsManagedHTTP(), err
 }
 
-// SetRustBinary updates the artifact without changing any site settings.
-func (s *Store) SetRustBinary(project Project, binary string) error {
+// SetHTTPBinary updates the artifact without changing any site settings.
+func (s *Store) SetHTTPBinary(project Project, binary string) error {
 	if !filepath.IsAbs(binary) {
-		return fmt.Errorf("Rust executable must have an absolute path")
+		return fmt.Errorf("Project executable must have an absolute path")
 	}
 	db, err := s.open()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	result, err := db.Exec(`UPDATE projects SET rust_binary = ?, updated_at = ?
-		WHERE path = ? AND rust_binary <> ''`, binary, formatTime(time.Now()), project.Path)
+	result, err := db.Exec(`UPDATE projects SET http_binary = ?, updated_at = ?
+		WHERE path = ? AND runtime_id = ? AND runtime_id <> 'laravel-php'`, binary, formatTime(time.Now()), project.Path, project.Runtime)
 	if err != nil {
 		return err
 	}
 	n, err := result.RowsAffected()
 	if err == nil && n == 0 {
-		return fmt.Errorf("Rust site %s is no longer linked", project.Name)
+		return fmt.Errorf("Managed site %s is no longer linked", project.Name)
 	}
 	return err
+}
+
+// MoveProject changes only the registered directory, leaving site identity and
+// its provisioned resources intact.
+func (s *Store) MoveProject(project Project, destination string) (Project, error) {
+	definition, ok := runtimes.Lookup(project.Runtime)
+	if !ok {
+		return Project{}, fmt.Errorf("unsupported runtime %q", project.Runtime)
+	}
+	destination, err := filepath.Abs(destination)
+	if err != nil {
+		return Project{}, err
+	}
+	if _, err := os.Stat(filepath.Join(destination, definition.Entrypoint)); err != nil {
+		return Project{}, err
+	}
+	db, err := s.open()
+	if err != nil {
+		return Project{}, err
+	}
+	defer db.Close()
+	project.UpdatedAt = time.Now().UTC()
+	res, err := db.Exec(`UPDATE projects SET path=?, updated_at=? WHERE name=? AND path=? AND runtime_id=?`, destination, formatTime(project.UpdatedAt), project.Name, project.Path, project.Runtime)
+	if err != nil {
+		return Project{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Project{}, err
+	}
+	if n != 1 {
+		return Project{}, fmt.Errorf("site %s changed before the move", project.Name)
+	}
+	project.Path = destination
+	return project, nil
 }
 
 func (s *Store) RemoveProject(name string) (Project, error) {
@@ -574,7 +621,7 @@ func (s *Store) SetProjectPHPVersion(name string, version string) (Project, erro
 	result, err := db.Exec(`
 		UPDATE projects
 		SET php_version = ?, updated_at = ?
-		WHERE name = ? AND rust_binary = ''
+		WHERE name = ? AND runtime_id = 'laravel-php'
 	`, version, formatTime(now), name)
 	if err != nil {
 		return Project{}, err
@@ -588,7 +635,7 @@ func (s *Store) SetProjectPHPVersion(name string, version string) (Project, erro
 	}
 
 	row := db.QueryRow(`
-		SELECT name, path, domain, php_version, rust_binary, node_mode, enabled,
+		SELECT name, path, domain, php_version, runtime_id, http_binary, node_mode, enabled,
 		       websocket_enabled, websocket_domain, websocket_port,
 		       created_at, updated_at
 		FROM projects
@@ -605,7 +652,7 @@ func (s *Store) Projects() ([]Project, error) {
 	defer db.Close()
 
 	rows, err := db.Query(`
-		SELECT name, path, domain, php_version, rust_binary, node_mode, enabled,
+		SELECT name, path, domain, php_version, runtime_id, http_binary, node_mode, enabled,
 		       websocket_enabled, websocket_domain, websocket_port,
 		       created_at, updated_at
 		FROM projects
@@ -1237,7 +1284,8 @@ func ensureSchema(db *sql.DB) error {
 			path TEXT NOT NULL UNIQUE,
 			domain TEXT NOT NULL UNIQUE,
 			php_version TEXT NOT NULL DEFAULT '',
-			rust_binary TEXT NOT NULL DEFAULT '',
+			runtime_id TEXT NOT NULL DEFAULT 'laravel-php',
+			http_binary TEXT NOT NULL DEFAULT '',
 			node_mode TEXT NOT NULL DEFAULT '',
 			enabled INTEGER NOT NULL DEFAULT 1,
 			websocket_enabled INTEGER NOT NULL DEFAULT 0,
@@ -1330,16 +1378,35 @@ func ensureSchema(db *sql.DB) error {
 			return err
 		}
 	}
-	// Older state databases have no Rust column.
-	if _, err := db.Exec(`SELECT rust_binary FROM projects LIMIT 0`); err != nil {
-		if _, alterErr := db.Exec(`ALTER TABLE projects ADD COLUMN rust_binary TEXT NOT NULL DEFAULT ''`); alterErr != nil {
+	// Migrate the original PHP-only and PHP/Rust registries in place.
+	if _, err := db.Exec(`SELECT http_binary FROM projects LIMIT 0`); err != nil {
+		if _, alterErr := db.Exec(`ALTER TABLE projects ADD COLUMN http_binary TEXT NOT NULL DEFAULT ''`); alterErr != nil {
 			// A second HerdLite process may have completed the migration first.
-			if _, checkErr := db.Exec(`SELECT rust_binary FROM projects LIMIT 0`); checkErr != nil {
+			if _, checkErr := db.Exec(`SELECT http_binary FROM projects LIMIT 0`); checkErr != nil {
 				return alterErr
 			}
 		}
 	}
-	return nil
+	if _, err := db.Exec(`SELECT runtime_id FROM projects LIMIT 0`); err != nil {
+		if _, alterErr := db.Exec(`ALTER TABLE projects ADD COLUMN runtime_id TEXT NOT NULL DEFAULT ''`); alterErr != nil {
+			if _, checkErr := db.Exec(`SELECT runtime_id FROM projects LIMIT 0`); checkErr != nil {
+				return alterErr
+			}
+		}
+	}
+	var pending int
+	err := db.QueryRow(`SELECT 1 FROM projects WHERE runtime_id = '' LIMIT 1`).Scan(&pending)
+	if err == nil {
+		oldBinary := `http_binary`
+		if _, legacyErr := db.Exec(`SELECT rust_binary FROM projects LIMIT 0`); legacyErr == nil {
+			oldBinary = `COALESCE(NULLIF(http_binary, ''), rust_binary)`
+		}
+		_, err = db.Exec(`UPDATE projects SET http_binary = ` + oldBinary + `, runtime_id = CASE WHEN ` + oldBinary + ` <> '' THEN 'laravel-rust' ELSE 'laravel-php' END WHERE runtime_id = ''`)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 func mailWhere(filter MailFilter, args *[]any) string {
@@ -1429,7 +1496,7 @@ func mailAttachments(db *sql.DB, messageID int64) ([]MailAttachment, error) {
 
 func projectByPath(db *sql.DB, path string) (Project, bool, error) {
 	row := db.QueryRow(`
-		SELECT name, path, domain, php_version, rust_binary, node_mode, enabled,
+		SELECT name, path, domain, php_version, runtime_id, http_binary, node_mode, enabled,
 		       websocket_enabled, websocket_domain, websocket_port,
 		       created_at, updated_at
 		FROM projects
@@ -1448,7 +1515,7 @@ func projectByPath(db *sql.DB, path string) (Project, bool, error) {
 
 func projectByName(db *sql.DB, name string) (Project, bool, error) {
 	row := db.QueryRow(`
-		SELECT name, path, domain, php_version, rust_binary, node_mode, enabled,
+		SELECT name, path, domain, php_version, runtime_id, http_binary, node_mode, enabled,
 		       websocket_enabled, websocket_domain, websocket_port,
 		       created_at, updated_at
 		FROM projects
@@ -1528,23 +1595,24 @@ func upsertProjectResource(db *sql.DB, resource ProjectResource) error {
 func upsertProject(db *sql.DB, project Project) error {
 	result, err := db.Exec(`
 		INSERT INTO projects (
-			name, path, domain, php_version, rust_binary, node_mode, enabled,
+			name, path, domain, php_version, runtime_id, http_binary, node_mode, enabled,
 			websocket_enabled, websocket_domain, websocket_port,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			path = excluded.path,
 			domain = excluded.domain,
 			php_version = excluded.php_version,
-			rust_binary = excluded.rust_binary,
+			runtime_id = excluded.runtime_id,
+			http_binary = excluded.http_binary,
 			node_mode = excluded.node_mode,
 			enabled = excluded.enabled,
 			websocket_enabled = excluded.websocket_enabled,
 			websocket_domain = excluded.websocket_domain,
 			websocket_port = excluded.websocket_port,
 			updated_at = excluded.updated_at
-		WHERE projects.rust_binary = '' AND excluded.rust_binary = ''
-	`, project.Name, project.Path, project.Domain, project.PHPVersion, project.RustBinary, project.NodeMode, boolInt(project.Enabled), boolInt(project.Websocket.Enabled), project.Websocket.Domain, project.Websocket.Port, formatTime(project.CreatedAt), formatTime(project.UpdatedAt))
+		WHERE projects.runtime_id = 'laravel-php' AND excluded.runtime_id = 'laravel-php'
+	`, project.Name, project.Path, project.Domain, project.PHPVersion, project.Runtime, project.HTTPBinary, project.NodeMode, boolInt(project.Enabled), boolInt(project.Websocket.Enabled), project.Websocket.Domain, project.Websocket.Port, formatTime(project.CreatedAt), formatTime(project.UpdatedAt))
 	if err != nil {
 		return err
 	}
@@ -1561,7 +1629,8 @@ func updateProjectByPath(db *sql.DB, project Project) error {
 			name = ?,
 			domain = ?,
 			php_version = ?,
-			rust_binary = ?,
+			runtime_id = ?,
+			http_binary = ?,
 			node_mode = ?,
 			enabled = ?,
 			websocket_enabled = ?,
@@ -1569,7 +1638,7 @@ func updateProjectByPath(db *sql.DB, project Project) error {
 			websocket_port = ?,
 			updated_at = ?
 		WHERE path = ?
-	`, project.Name, project.Domain, project.PHPVersion, project.RustBinary, project.NodeMode, boolInt(project.Enabled), boolInt(project.Websocket.Enabled), project.Websocket.Domain, project.Websocket.Port, formatTime(project.UpdatedAt), project.Path)
+	`, project.Name, project.Domain, project.PHPVersion, project.Runtime, project.HTTPBinary, project.NodeMode, boolInt(project.Enabled), boolInt(project.Websocket.Enabled), project.Websocket.Domain, project.Websocket.Port, formatTime(project.UpdatedAt), project.Path)
 	return err
 }
 
@@ -1588,7 +1657,8 @@ func scanProject(scanner projectScanner) (Project, error) {
 		&project.Path,
 		&project.Domain,
 		&project.PHPVersion,
-		&project.RustBinary,
+		&project.Runtime,
+		&project.HTTPBinary,
 		&project.NodeMode,
 		&enabled,
 		&wsEnabled,

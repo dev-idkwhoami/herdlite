@@ -18,8 +18,8 @@ import (
 
 	"herdlite/internal/debugui"
 	"herdlite/internal/mail"
+	"herdlite/internal/managedhttp"
 	"herdlite/internal/paths"
-	"herdlite/internal/rustsite"
 	"herdlite/internal/state"
 )
 
@@ -55,7 +55,7 @@ func (m Manager) Start(ctx context.Context) error {
 		}
 		m.printf("Daemon is already running.\n")
 		m.printf("  pid:  %d\n", status.PID)
-		m.printf("  mail:  http://%s\n", mail.HTTPAddr)
+		m.printf("  control: http://%s\n", debugui.HTTPAddr)
 		m.printf("  debug: %s\n", debugui.BaseAppURL)
 		return nil
 	}
@@ -95,7 +95,7 @@ func (m Manager) Start(ctx context.Context) error {
 		if status.Running && status.Healthy {
 			m.printf("Started Herdlite daemon.\n")
 			m.printf("  pid:  %d\n", status.PID)
-			m.printf("  mail:  http://%s\n", mail.HTTPAddr)
+			m.printf("  control: http://%s\n", debugui.HTTPAddr)
 			m.printf("  debug: %s\n", debugui.BaseAppURL)
 			return nil
 		}
@@ -104,10 +104,10 @@ func (m Manager) Start(ctx context.Context) error {
 	return fmt.Errorf("daemon did not start; check %s", logPath)
 }
 
-// EnsureRustProxy also handles a daemon still running the pre-Rust executable.
-func (m Manager) EnsureRustProxy(ctx context.Context) error {
+// EnsureSiteProxy also handles a daemon still running the pre-Rust executable.
+func (m Manager) EnsureSiteProxy(ctx context.Context) error {
 	healthy := func() bool {
-		conn, err := net.DialTimeout("unix", rustsite.SocketPath(m.Paths), 200*time.Millisecond)
+		conn, err := net.DialTimeout("unix", managedhttp.SocketPath(m.Paths), 200*time.Millisecond)
 		if err != nil {
 			return false
 		}
@@ -127,7 +127,7 @@ func (m Manager) EnsureRustProxy(ctx context.Context) error {
 		}
 	}
 	if !healthy() {
-		return fmt.Errorf("Rust proxy is unavailable; check %s", m.LogPath())
+		return fmt.Errorf("site proxy is unavailable; check %s", m.LogPath())
 	}
 	return nil
 }
@@ -187,7 +187,7 @@ func (s Service) Run(ctx context.Context) error {
 
 	fmt.Fprintln(s.Out, "Herdlite daemon started.")
 	fmt.Fprintf(s.Out, "Mail SMTP: %s\n", mail.SMTPAddr)
-	fmt.Fprintf(s.Out, "Mail HTTP: http://%s\n", mail.HTTPAddr)
+	fmt.Fprintf(s.Out, "Control HTTP: http://%s\n", debugui.HTTPAddr)
 	fmt.Fprintf(s.Out, "Debug UI: %s\n", debugui.BaseAppURL)
 	if s.Token == "" {
 		s.Token = randomToken()
@@ -195,33 +195,32 @@ func (s Service) Run(ctx context.Context) error {
 	if s.Events == nil {
 		s.Events = NewEventHub()
 	}
-	rustSupervisor := rustsite.NewSupervisor(ctx, s.Store, s.Paths)
-	defer rustSupervisor.Close()
-	if listener, err := rustsite.Listen(rustsite.SocketPath(s.Paths)); err != nil {
+	appSupervisor := managedhttp.NewSupervisor(ctx, s.Store, s.Paths)
+	defer appSupervisor.Close()
+	if listener, err := managedhttp.Listen(managedhttp.SocketPath(s.Paths)); err != nil {
 		// An unavailable Rust socket must not break the existing debug and mail services.
-		fmt.Fprintf(s.Out, "Rust proxy: %v\n", err)
+		fmt.Fprintf(s.Out, "site proxy: %v\n", err)
 	} else {
-		server := &http.Server{Handler: rustSupervisor, ReadHeaderTimeout: 5 * time.Second}
+		server := &http.Server{Handler: appSupervisor, ReadHeaderTimeout: 5 * time.Second}
 		defer server.Close()
-		go rustSupervisor.Watch()
+		go appSupervisor.Watch()
 		go func() {
-			if _, err := rustsite.Purge(s.Paths, false); err != nil {
-				fmt.Fprintf(s.Out, "Rust process cleanup: %v\n", err)
+			if _, err := managedhttp.Purge(s.Paths, false); err != nil {
+				fmt.Fprintf(s.Out, "Managed application process cleanup: %v\n", err)
 			}
 			if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-				fmt.Fprintf(s.Out, "Rust proxy: %v\n", err)
+				fmt.Fprintf(s.Out, "site proxy: %v\n", err)
 			}
 		}()
 	}
-	return (mail.Service{
-		Paths:         s.Paths,
-		Store:         s.Store,
-		Out:           s.Out,
-		ExtraHandlers: s.registerHTTPHandlers,
+	return s.runLocalServices(ctx, mail.Service{
+		Paths: s.Paths,
+		Store: s.Store,
+		Out:   s.Out,
 		OnMail: func(message state.MailMessage) {
 			s.publish("mail.created", strconv.FormatInt(message.ID, 10))
 		},
-	}).Run(ctx)
+	})
 }
 
 func (s Service) registerHTTPHandlers(mux *http.ServeMux) {
@@ -243,7 +242,7 @@ func (s Service) publish(eventType string, id string) {
 
 func HTTPHealthy() bool {
 	client := http.Client{Timeout: 200 * time.Millisecond}
-	resp, err := client.Get("http://" + mail.HTTPAddr + "/health")
+	resp, err := client.Get("http://" + debugui.HTTPAddr + "/health")
 	if err != nil {
 		return false
 	}

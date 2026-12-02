@@ -7,7 +7,8 @@ import (
 	"strings"
 
 	"herdlite/internal/app"
-	"herdlite/internal/rustsite"
+	"herdlite/internal/managedhttp"
+	"herdlite/internal/runtimes"
 	"herdlite/internal/state"
 )
 
@@ -73,7 +74,7 @@ func resolveExistingProject(a *app.App, selector projectSelector) (state.Project
 	return project, nil
 }
 
-func resolveLinkPath(a *app.App, selector projectSelector, mode string) (string, *state.Project, error) {
+func resolveLinkPath(a *app.App, selector projectSelector, mode runtimes.ID) (string, *state.Project, error) {
 	if !selector.Provided {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -96,7 +97,7 @@ func resolveLinkPath(a *app.App, selector projectSelector, mode string) (string,
 	return project.Path, &project, nil
 }
 
-func resolveLinkDirectory(a *app.App, dir, mode string) (string, *state.Project, error) {
+func resolveLinkDirectory(a *app.App, dir string, mode runtimes.ID) (string, *state.Project, error) {
 	root, rootErr := linkRoot(dir, mode)
 	if mode == "" {
 		project, found, err := a.Store.ProjectForWorkingDirectory(dir)
@@ -110,7 +111,7 @@ func resolveLinkDirectory(a *app.App, dir, mode string) (string, *state.Project,
 	return root, nil, rootErr
 }
 
-func linkRoot(path, mode string) (string, error) {
+func linkRoot(path string, mode runtimes.ID) (string, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
@@ -124,28 +125,42 @@ func linkRoot(path, mode string) (string, error) {
 	}
 
 	for {
-		publicIndex := filepath.Join(absPath, "public", "index.php")
-		if mode != "rust" {
-			if _, err := os.Stat(publicIndex); err == nil {
+		if d, explicit := runtimes.Lookup(mode); explicit {
+			if _, err := os.Stat(filepath.Join(absPath, d.Entrypoint)); err == nil {
 				return absPath, nil
 			}
-		}
-		if mode == "rust" {
-			if _, err := os.Stat(filepath.Join(absPath, "Cargo.toml")); err == nil {
+		} else {
+			id, err := detectRuntime(absPath)
+			if err != nil {
+				return "", err
+			}
+			if id != "" {
 				return absPath, nil
 			}
-		} else if mode == "" && rustsite.Detect(absPath) {
-			return absPath, nil
 		}
 		parent := filepath.Dir(absPath)
 		if parent == absPath {
-			if mode == "rust" {
-				return "", fmt.Errorf("expected Cargo.toml at or above %s", path)
+			if d, ok := runtimes.Lookup(mode); ok {
+				return "", fmt.Errorf("expected %s at or above %s", d.Entrypoint, path)
 			}
-			return "", fmt.Errorf("expected Laravel public/index.php or a Laravel Rust Cargo.toml at or above %s", path)
+			return "", fmt.Errorf("no supported Laravel project found at or above %s", path)
 		}
 		absPath = parent
 	}
+}
+
+func detectRuntime(dir string) (runtimes.ID, error) {
+	id, err := managedhttp.DetectRuntime(dir)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(filepath.Join(dir, "public", "index.php")); err == nil {
+		if id != "" {
+			return "", fmt.Errorf("multiple app runtimes detected in %s; use --runtime", dir)
+		}
+		return runtimes.PHP, nil
+	}
+	return id, nil
 }
 
 func isPathSelector(value string) bool {

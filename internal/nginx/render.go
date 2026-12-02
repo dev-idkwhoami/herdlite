@@ -14,8 +14,8 @@ import (
 
 	"herdlite/internal/certs"
 	"herdlite/internal/debugui"
+	"herdlite/internal/managedhttp"
 	"herdlite/internal/paths"
-	"herdlite/internal/rustsite"
 	"herdlite/internal/state"
 )
 
@@ -25,8 +25,8 @@ var debugTemplate string
 //go:embed templates/websocket.conf.tmpl
 var websocketTemplate string
 
-//go:embed templates/rust.conf.tmpl
-var rustTemplate string
+//go:embed templates/managed.conf.tmpl
+var managedTemplate string
 
 //go:embed templates/site.conf.tmpl
 var siteTemplate string
@@ -74,8 +74,8 @@ func (m Manager) WriteBaseConfig() (string, error) {
 }
 
 func (m Manager) WriteSite(project state.Project, runtime state.PHPRuntime, cert certs.SiteCert) (string, error) {
-	if project.IsRust() {
-		return "", fmt.Errorf("cannot write a FastCGI site for Laravel Rust")
+	if project.IsManagedHTTP() {
+		return "", fmt.Errorf("cannot write a FastCGI site for %s", project.Runtime)
 	}
 	if project.Domain == "" {
 		return "", fmt.Errorf("project domain is empty")
@@ -111,7 +111,7 @@ func (m Manager) WriteSite(project state.Project, runtime state.PHPRuntime, cert
 
 var dnsLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
-func ValidateRustDomain(domain string) error {
+func ValidateManagedDomain(domain string) error {
 	labels := strings.Split(domain, ".")
 	if len(labels) >= 2 && len(domain) <= 253 {
 		valid := true
@@ -125,15 +125,15 @@ func ValidateRustDomain(domain string) error {
 	return fmt.Errorf("invalid or reserved Rust site domain %q", domain)
 }
 
-func (m Manager) WriteRustSite(project state.Project, cert certs.SiteCert) (string, error) {
-	if err := ValidateRustDomain(project.Domain); err != nil {
+func (m Manager) WriteManagedSite(project state.Project, cert certs.SiteCert) (string, error) {
+	if err := ValidateManagedDomain(project.Domain); err != nil {
 		return "", err
 	}
-	content := replaceAll(rustTemplate, map[string]string{
+	content := replaceAll(managedTemplate, map[string]string{
 		"{{DOMAIN}}":     project.Domain,
 		"{{CERT_PATH}}":  strconv.Quote(cert.CertPath),
 		"{{KEY_PATH}}":   strconv.Quote(cert.KeyPath),
-		"{{RUST_PROXY}}": strconv.Quote("http://unix:" + rustsite.SocketPath(m.Paths) + ":"),
+		"{{SITE_PROXY}}": strconv.Quote("http://unix:" + managedhttp.SocketPath(m.Paths) + ":"),
 	})
 	if err := os.MkdirAll(m.Paths.NginxSitesDir, 0o755); err != nil {
 		return "", err

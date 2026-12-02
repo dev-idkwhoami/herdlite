@@ -21,15 +21,13 @@ import (
 
 const (
 	SMTPAddr = "127.0.0.1:1025"
-	HTTPAddr = "127.0.0.1:7391"
 )
 
 type Service struct {
-	Paths         paths.Paths
-	Store         *state.Store
-	Out           io.Writer
-	ExtraHandlers func(*http.ServeMux)
-	OnMail        func(state.MailMessage)
+	Paths  paths.Paths
+	Store  *state.Store
+	Out    io.Writer
+	OnMail func(state.MailMessage)
 }
 
 func (s Service) Run(ctx context.Context) error {
@@ -43,55 +41,29 @@ func (s Service) Run(ctx context.Context) error {
 	smtpServer.AllowInsecureAuth = true
 	smtpServer.ErrorLog = log.New(s.Out, "smtp: ", log.LstdFlags)
 
-	httpServer := &http.Server{
-		Addr:              HTTPAddr,
-		Handler:           s.httpHandler(),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	errs := make(chan error, 2)
-	go func() {
-		err := smtpServer.ListenAndServe()
-		if err != nil && !errors.Is(err, smtp.ErrServerClosed) {
-			errs <- err
-			return
-		}
-		errs <- nil
-	}()
-	go func() {
-		err := httpServer.ListenAndServe()
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errs <- err
-			return
-		}
-		errs <- nil
-	}()
-
+	errs := make(chan error, 1)
+	go func() { errs <- smtpServer.ListenAndServe() }()
 	select {
 	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return smtpServer.Shutdown(shutdown)
 	case err := <-errs:
-		if err != nil {
-			_ = smtpServer.Shutdown(context.Background())
-			_ = httpServer.Shutdown(context.Background())
-			return err
+		if errors.Is(err, smtp.ErrServerClosed) {
+			return nil
 		}
+		return err
 	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_ = smtpServer.Shutdown(shutdownCtx)
-	_ = httpServer.Shutdown(shutdownCtx)
-	return nil
 }
 
 func (s Service) httpHandler() http.Handler {
 	mux := http.NewServeMux()
-	if s.ExtraHandlers != nil {
-		s.ExtraHandlers(mux)
-	}
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
+	s.RegisterHTTP(mux)
+	return mux
+}
+
+// RegisterHTTP mounts mail previews on the control-plane HTTP server.
+func (s Service) RegisterHTTP(mux *http.ServeMux) {
 	mux.HandleFunc("/mail/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/mail/")
 		if strings.HasSuffix(rest, "/html") {
@@ -104,7 +76,6 @@ func (s Service) httpHandler() http.Handler {
 		}
 		http.NotFound(w, r)
 	})
-	return mux
 }
 
 func (s Service) serveMailHTML(w http.ResponseWriter, r *http.Request, idText string) {

@@ -25,6 +25,25 @@ func TestCommandRegistryUsesDebugAndAppCommands(t *testing.T) {
 	}
 }
 
+func TestGroupedHelpShowsSiteCommandsWithoutAdvancedHelp(t *testing.T) {
+	a, out := updateTestApp(t)
+	if got := dispatch(a, "herdlite", allCommands(), nil, []string{"--help"}); got != 0 {
+		t.Fatal(got)
+	}
+	for _, group := range []string{"site", "services", "runtime", "debug", "system"} {
+		if !strings.Contains(out.String(), "  "+group+" ") {
+			t.Fatalf("root help is missing %q", group)
+		}
+	}
+	if strings.Contains(out.String(), "helpd") || strings.Contains(out.String(), "shim") {
+		t.Fatalf("root help exposes internal commands: %s", out.String())
+	}
+	out.Reset()
+	if got := dispatch(a, "herdlite", allCommands(), nil, []string{"site", "--help"}); got != 0 || !strings.Contains(out.String(), "change the path of a registered site") {
+		t.Fatalf("site help: %d %s", got, out.String())
+	}
+}
+
 func TestDesktopAppInstallAndRemove(t *testing.T) {
 	dataHome := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", dataHome)

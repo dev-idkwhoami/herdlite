@@ -10,6 +10,7 @@ import (
 	"herdlite/internal/app"
 	"herdlite/internal/composer"
 	"herdlite/internal/daemon"
+	"herdlite/internal/debugui"
 	"herdlite/internal/mail"
 	"herdlite/internal/postgres"
 )
@@ -39,7 +40,7 @@ func runDoctor(a *app.App, args []string) int {
 	heading(a.Out, "Services")
 	status := (daemon.Manager{Paths: a.Paths, Store: a.Store, Out: a.Out}).Status()
 	if status.Running && status.Healthy {
-		checkLine(a, "daemon", "ok", fmt.Sprintf("pid %d, http://%s", status.PID, mail.HTTPAddr))
+		checkLine(a, "daemon", "ok", fmt.Sprintf("pid %d, http://%s", status.PID, debugui.HTTPAddr))
 	} else if status.Running {
 		checkLine(a, "daemon", "warn", fmt.Sprintf("pid %d, health failed", status.PID))
 	} else {

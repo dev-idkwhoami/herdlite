@@ -2,7 +2,7 @@
 
 Herdlite is a personal Laravel development runtime for Linux, currently aimed at CachyOS and other Arch-like systems.
 
-The goal is to provide the parts of Laravel Herd that are useful on a daily workstation: local `.test` domains, HTTPS, PHP version management, Nginx/PHP-FPM hosting, PostgreSQL, Composer, shell shims, mail capture, logs, and early debug tooling.
+It hosts PHP, Go, and Rust Laravel projects on local `.test` domains with HTTPS. PHP runs through Nginx and PHP-FPM. Go and Rust run on demand with Vite and automatic rebuilds. Herdlite also manages PHP versions, PostgreSQL, Composer, shell shims, and local debugging tools.
 
 This is not designed as a broad compatibility product. It is intentionally optimized for one developer machine and one preferred stack.
 
@@ -12,7 +12,7 @@ Herdlite currently manages:
 
 - Herdlite-built PHP runtimes installed under the user data directory
 - PHP-FPM config generation per installed PHP runtime
-- Nginx config generation for Laravel projects
+- Nginx routing for PHP-FPM and on-demand Laravel Go and Rust servers
 - `.test` wildcard DNS setup
 - local CA and site certificates
 - project-aware shell shims for `php`, `composer`, `node`, `npm`, and `npx`
@@ -20,8 +20,7 @@ Herdlite currently manages:
 - per-project PostgreSQL database creation on link
 - Laravel `.env` updates for mail and database settings
 - local SMTP mail catching
-- browser mail viewer with attachment serving
-- daemon log viewer
+- embedded React and Flux UI dashboard for mail, dumps, logs, and PHP queues
 - experimental Symfony VarDumper capture via PHP `auto_prepend_file`
 - GitHub release packaging for prebuilt CLI binaries
 
@@ -71,6 +70,7 @@ herdlite install
 Development requirements:
 
 - Go 1.22+
+- Node.js 22.12+ (or 20.19+ on Node 20) and npm for the embedded dashboard
 - C compiler/toolchain
 - SQLite development headers
 - `pkg-config`
@@ -78,12 +78,14 @@ Development requirements:
 Build:
 
 ```sh
+npm ci --prefix internal/daemon/ui
 make build
 ```
 
 Run tests:
 
 ```sh
+npm run check --prefix internal/daemon/ui
 make test
 ```
 
@@ -102,6 +104,20 @@ VERSION=v0.1.0 make release
 Release output is written to `dist/`.
 
 ## Common Usage
+
+Run `herdlite --help` for the command groups. Each group has its own help.
+
+| Group | Examples |
+| --- | --- |
+| `site` | `link`, `list`, `move`, `open`, `unlink`, `rebuild`, `env`, `cleanup` |
+| `services` | `start`, `stop`, `restart`, `status`, `cleanup`, `postgres` |
+| `runtime` | `php`, `node`, `composer`, `vite-runner` |
+| `debug` | `open`, `mail`, `launcher` |
+| `system` | `update`, `install`, `uninstall`, `repair`, `doctor`, `paths`, `dns-sync`, `cert` |
+
+`link`, `list`, `open`, and `start` are shortcuts. For an existing site whose
+folder moved, run `herdlite site move --p <name> <new-directory>`. This changes
+the hosting path without renaming the domain or recreating the database.
 
 Install Herdlite runtime pieces:
 
@@ -241,11 +257,12 @@ herdlite purge --dry-run
 herdlite purge
 ```
 
-## Laravel Rust Sites
+## Laravel Rust and Go Sites
 
-HerdLite detects a Laravel Rust dependency in `Cargo.toml`. From the project root, run
-`herdlite link`, or use `herdlite link --rust` to select the Rust runtime explicitly.
-Cargo and the Rust toolchain required by the project must already be installed.
+HerdLite detects Laravel Rust from `Cargo.toml` and Laravel Go from a
+`go.laravel.com` requirement in `go.mod`. Run `herdlite site link` from a project
+root or pass `--runtime rust` or `--runtime go` to choose explicitly. Install the
+project's required Go or Rust toolchain first.
 
 Linking builds the development binary and provisions a HerdLite PostgreSQL database.
 It seeds a missing `.env` from `.env.example`, sets the HTTPS `APP_URL` and the local
@@ -254,38 +271,54 @@ replacing existing custom database settings. Use `--replace-database` to confirm
 replacement non-interactively. Apply migrations yourself when ready.
 
 ```sh
-herdlite link
-cargo run -- migrate
-npm ci # if frontend dependencies are not already installed
-herdlite start
-herdlite open
+herdlite site link
+go run . migrate # For Laravel Rust use cargo run -- migrate
+bun install # if frontend dependencies are not already installed
+herdlite services start
+herdlite site open
 ```
 
 HerdLite starts the compiled HTTP server when you first visit the site. If the
 project defines `dev:vite`, HerdLite also starts that script on a local port for
 frontend hot reload and waits for both servers. If startup takes more than half
 a second, a browser page waits and then reloads the original URL. API calls and
-form submissions do not receive that page. Startup logs are in `rust-<site>.log`
+form submissions do not receive that page. Startup logs are in `rust-<site>.log` or `go-<site>.log`
 and `vite-<site>.log` under the directory shown by `herdlite paths`.
+
+Managed Vite defaults to Bun (`bun run --bun dev:vite`). Use
+`herdlite runtime vite-runner` to see the current runner, or
+`herdlite runtime vite-runner npm` to use npm instead. This setting applies to all
+managed sites when their Vite process next starts. For a manually started
+Vite server, HerdLite continues to use that server and leaves its runner alone.
 
 Managed processes stop after five minutes without a request to the site, when
 the site is unlinked, or when HerdLite stops. A dedicated Vite connection does
-not keep an idle site awake. `herdlite rust purge` cleans up orphaned processes
-from this HerdLite installation. Add `--all` to also stop the Rust and Vite
+not keep an idle site awake. `herdlite services cleanup` cleans up orphaned processes
+from this HerdLite installation. Add `--all` to also stop the app and Vite
 processes it currently manages. Neither form unlinks sites or stops a manually
 started Vite.
 
-While a site is awake, HerdLite batches Rust source and Cargo file changes and
+While a site is awake, HerdLite batches source changes for its runtime and
 rebuilds in the background. It keeps the old server available until the new
 binary is listening. If a build fails, the browser shows the log location and
-offers to open the last working build. Vite stays running during a Rust rebuild.
-On a cold visit, Cargo checks for edits made while the site was asleep before
-the server starts. `herdlite rust rebuild` is also available for a manual build.
+offers to open the last working build. Vite stays running during a rebuild.
+On a cold visit, the toolchain catches edits made while the site was asleep.
+`herdlite site rebuild` is also available for a manual build.
 
 HerdLite does not launch queue workers or Reverb. It forwards the
 original HTTPS request metadata. If your app relies on request-derived schemes
 or client IPs, configure Laravel to trust the local loopback proxy in its local
-development configuration. See the [Laravel Rust proxy documentation](https://laravel.com/rust/docs/deployment#behind-a-load-balancer).
+development configuration. See the Laravel [Rust](https://laravel.com/rust/docs/deployment#behind-a-load-balancer)
+and [Go](https://laravel.com/go/docs/deployment#behind-a-load-balancer) proxy documentation.
+
+### Adding a runtime in code
+
+Define the project runtime and transport in `internal/runtimes`. For a managed
+HTTP application, register its detector, build command, source inputs, and
+launch command in `internal/managedhttp/drivers.go`. The supervisor handles
+routing, process ownership, readiness, Vite, rebuilds and shutdown for every
+registered HTTP driver. Keep framework-specific setup in the driver rather
+than adding language checks to CLI dispatch or nginx rendering.
 
 ## PHP Management
 
@@ -417,22 +450,22 @@ herdlite mail clear
 
 ## Debug UI
 
-Open the debug UI:
+Open the browser dashboard:
 
 ```sh
-herdlite debug
+herdlite debug open
 ```
 
-The debug UI includes mail, dumps, logs with project/source filters, and per-project Laravel queue worker controls.
+The Go daemon serves the embedded React and Flux UI dashboard. It includes mail, dumps, logs with project/source filters, and per-project PHP Laravel queue worker controls. Those controls do not manage Go or Rust queue workers. The dashboard runs locally and does not need a separate frontend server.
 
 Install or remove a desktop launcher for the debug UI:
 
 ```sh
-herdlite app install
-herdlite app remove
+herdlite debug launcher install
+herdlite debug launcher remove
 ```
 
-Dump capture is experimental. It uses a Herdlite-managed PHP prepend file and Symfony VarDumper when the project already provides Symfony VarDumper through its normal dependencies.
+The launcher opens the browser dashboard. Dump capture is experimental and PHP-only. It uses a Herdlite-managed PHP prepend file and Symfony VarDumper when the project already provides Symfony VarDumper through its normal dependencies.
 
 ## Repair And Uninstall
 

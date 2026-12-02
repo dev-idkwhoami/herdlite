@@ -26,7 +26,7 @@ func TestUpdateAliasesAndValidation(t *testing.T) {
 		for _, cmd := range allCommands() {
 			if cmd.Name == name {
 				found = true
-				if cmd.Run(a, []string{"--help"}) != 0 {
+				if dispatch(a, "herdlite", allCommands(), nil, []string{name, "--help"}) != 0 {
 					t.Fatal(name)
 				}
 			}

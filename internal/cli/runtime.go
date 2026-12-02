@@ -78,6 +78,19 @@ func runRestart(a *app.App, args []string) int {
 	return 0
 }
 
+func runServicesStatus(a *app.App, args []string) int {
+	if hasHelp(args) || len(args) != 0 {
+		fmt.Fprintln(a.Out, "Usage: herdlite services status")
+		return codeForUsage(args, 0)
+	}
+	m := services.HostingManager{Paths: a.Paths, Store: a.Store, Out: a.Out}
+	if err := m.ReportStatus(context.Background()); err != nil {
+		fmt.Fprintf(a.Err, "services status: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func runPaths(a *app.App, args []string) int {
 	if hasHelp(args) {
 		fmt.Fprintln(a.Out, "Usage: herdlite paths")

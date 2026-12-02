@@ -73,16 +73,16 @@ func runEnvApply(a *app.App, args []string) int {
 		return 1
 	}
 
-	if project.IsRust() {
+	if project.IsManagedHTTP() {
 		if rustUnsupportedOption {
-			fmt.Fprintln(a.Err, "env apply: mail and WebSocket setup are not managed for Rust sites")
+			fmt.Fprintln(a.Err, "env apply: mail and WebSocket setup are not managed for HTTP sites")
 			return 1
 		}
 		database := ""
 		if applyDatabase {
 			database = projectDatabaseName(project)
 		}
-		plan, err := rustEnvPlan(a, project, database, replaceDatabase)
+		plan, err := managedEnvPlan(a, project, database, replaceDatabase)
 		if err == nil {
 			err = plan.Apply()
 		}
@@ -95,7 +95,7 @@ func runEnvApply(a *app.App, args []string) int {
 	}
 
 	if replaceDatabase {
-		fmt.Fprintln(a.Err, "env apply: --replace-database is for Laravel Rust sites")
+		fmt.Fprintln(a.Err, "env apply: --replace-database is for managed HTTP sites")
 		return 1
 	}
 	values := laravel.AppEnv(project.Domain)

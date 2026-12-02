@@ -163,12 +163,12 @@ func TestWriteDebugSiteConfig(t *testing.T) {
 	}
 }
 
-func TestWriteRustSiteConfig(t *testing.T) {
+func TestWriteManagedSiteConfig(t *testing.T) {
 	root := t.TempDir()
 	m := Manager{Paths: paths.Paths{RuntimeDir: root, NginxSitesDir: filepath.Join(root, "sites")}}
-	project := state.Project{Name: "rust", Domain: "rust.test", RustBinary: "/tmp/compiled"}
+	project := state.Project{Name: "rust", Domain: "rust.test", HTTPBinary: "/tmp/compiled"}
 	cert := certs.SiteCert{CertPath: "/tmp/example.crt", KeyPath: "/tmp/example.key"}
-	path, err := m.WriteRustSite(project, cert)
+	path, err := m.WriteManagedSite(project, cert)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestWriteRustSiteConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"server_name rust.test;", "http://unix:" + filepath.Join(root, "rust-proxy", "http.sock") + ":", "X-Forwarded-Proto https;", "proxy_next_upstream off;"} {
+	for _, want := range []string{"server_name rust.test;", "http://unix:" + filepath.Join(root, "site-proxy", "http.sock") + ":", "X-Forwarded-Proto https;", "proxy_next_upstream off;"} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("missing %q in %s", want, data)
 		}
@@ -185,7 +185,7 @@ func TestWriteRustSiteConfig(t *testing.T) {
 		t.Fatal("Rust site must not render PHP directives")
 	}
 	project.Domain = "bad.test; include /tmp/other.conf"
-	if _, err := m.WriteRustSite(project, cert); err == nil {
+	if _, err := m.WriteManagedSite(project, cert); err == nil {
 		t.Fatal("invalid domain was accepted")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"herdlite/internal/managedhttp"
 	"herdlite/internal/queue"
 )
 
@@ -131,6 +132,14 @@ func (s Service) logs() []logEntry {
 		projects, err := s.Store.Projects()
 		if err == nil {
 			for _, project := range projects {
+				if project.IsManagedHTTP() {
+					id := queue.IDPart(project.Name)
+					out = append(out,
+						logEntry{ID: "app-" + id, Label: project.Name + " Server", Kind: "app", ProjectName: project.Name, Path: managedhttp.BackendLogPath(s.Paths, project)},
+						logEntry{ID: "vite-" + id, Label: project.Name + " Vite", Kind: "vite", ProjectName: project.Name, Path: managedhttp.ViteLogPath(s.Paths, project)},
+					)
+					continue
+				}
 				out = append(out, logEntry{
 					ID:          "laravel-" + queue.IDPart(project.Name),
 					Label:       project.Name + " Laravel",

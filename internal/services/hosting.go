@@ -53,46 +53,8 @@ func (m HostingManager) Start(ctx context.Context) error {
 		return fmt.Errorf("render nginx config: %w", err)
 	}
 	for _, project := range projects {
-		if !project.Enabled {
-			if err := nginxManager.RemoveSite(project); err != nil {
-				return fmt.Errorf("remove disabled nginx site config for %s: %w", project.Name, err)
-			}
-			continue
-		}
-		if project.IsRust() {
-			cert, err := (certs.Manager{Paths: m.Paths}).EnsureSite(project.Domain)
-			if err != nil {
-				return fmt.Errorf("ensure certificate for %s: %w", project.Domain, err)
-			}
-			if _, err := nginxManager.WriteRustSite(project, cert); err != nil {
-				return fmt.Errorf("render nginx Rust site for %s: %w", project.Name, err)
-			}
-			continue
-		}
-		runtime, found, err := m.Store.PHPRuntimeForRequest(project.PHPVersion)
-		if err != nil {
+		if err := m.RenderSite(project); err != nil {
 			return err
-		}
-		if !found {
-			return fmt.Errorf("PHP %s for project %s is not installed", project.PHPVersion, project.Name)
-		}
-		cert, err := (certs.Manager{Paths: m.Paths}).EnsureSite(project.Domain)
-		if err != nil {
-			return fmt.Errorf("ensure certificate for %s: %w", project.Domain, err)
-		}
-		if _, err := nginxManager.WriteSite(project, runtime, cert); err != nil {
-			return fmt.Errorf("render nginx site config for %s: %w", project.Name, err)
-		}
-		if project.Websocket.Enabled {
-			wsCert, err := (certs.Manager{Paths: m.Paths}).EnsureSite(project.Websocket.Domain)
-			if err != nil {
-				return fmt.Errorf("ensure websocket certificate for %s: %w", project.Websocket.Domain, err)
-			}
-			if _, err := nginxManager.WriteWebsocket(project, wsCert); err != nil {
-				return fmt.Errorf("render nginx websocket config for %s: %w", project.Name, err)
-			}
-		} else if err := nginxManager.RemoveWebsocket(project); err != nil {
-			return fmt.Errorf("remove nginx websocket config for %s: %w", project.Name, err)
 		}
 	}
 	if _, err := nginxManager.WriteDebugSite(); err != nil {
@@ -103,9 +65,9 @@ func (m HostingManager) Start(ctx context.Context) error {
 	}
 	daemonManager := daemon.Manager{Paths: m.Paths, Store: m.Store, Out: m.Out}
 	for _, project := range projects {
-		if project.Enabled && project.IsRust() {
-			if err := daemonManager.EnsureRustProxy(ctx); err != nil {
-				return fmt.Errorf("start Rust proxy: %w", err)
+		if project.Enabled && project.IsManagedHTTP() {
+			if err := daemonManager.EnsureSiteProxy(ctx); err != nil {
+				return fmt.Errorf("start site proxy: %w", err)
 			}
 			return nil
 		}
@@ -114,6 +76,70 @@ func (m HostingManager) Start(ctx context.Context) error {
 		return fmt.Errorf("start daemon: %w", err)
 	}
 	return nil
+}
+
+func (m HostingManager) ReportStatus(ctx context.Context) error {
+	if pidAlive(filepath.Join(m.Paths.NginxDir, "nginx.pid")) {
+		m.printf("nginx: running\n")
+	} else {
+		m.printf("nginx: stopped\n")
+	}
+	d := (daemon.Manager{Paths: m.Paths, Store: m.Store, Out: m.Out}).Status()
+	if !d.Running {
+		m.printf("HerdLite daemon: stopped\n")
+	} else if d.Healthy {
+		m.printf("HerdLite daemon: running (PID %d)\n", d.PID)
+	} else {
+		m.printf("HerdLite daemon: unhealthy (PID %d)\n", d.PID)
+	}
+	php, err := m.Store.PHPRuntimes()
+	if err != nil {
+		return err
+	}
+	for _, runtime := range php {
+		if pidAlive(phpmanager.ConfigPathsForPrefix(runtime.Prefix).PID) {
+			m.printf("PHP-FPM %s: running\n", runtime.Version)
+		} else {
+			m.printf("PHP-FPM %s: stopped\n", runtime.Version)
+		}
+	}
+	return (postgres.Manager{Paths: m.Paths, Out: m.Out}).Status(ctx)
+}
+
+// RenderSite is shared by startup and project maintenance.
+func (m HostingManager) RenderSite(project state.Project) error {
+	nginxManager := nginx.Manager{Paths: m.Paths}
+	if !project.Enabled {
+		return nginxManager.RemoveSite(project)
+	}
+	cm := certs.Manager{Paths: m.Paths}
+	cert, err := cm.EnsureSite(project.Domain)
+	if err != nil {
+		return fmt.Errorf("ensure certificate for %s: %w", project.Domain, err)
+	}
+	if project.IsManagedHTTP() {
+		_, err := nginxManager.WriteManagedSite(project, cert)
+		return err
+	}
+	runtime, found, err := m.Store.PHPRuntimeForRequest(project.PHPVersion)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("PHP %s for project %s is not installed", project.PHPVersion, project.Name)
+	}
+	if _, err := nginxManager.WriteSite(project, runtime, cert); err != nil {
+		return err
+	}
+	if !project.Websocket.Enabled {
+		return nginxManager.RemoveWebsocket(project)
+	}
+	wsCert, err := cm.EnsureSite(project.Websocket.Domain)
+	if err != nil {
+		return err
+	}
+	_, err = nginxManager.WriteWebsocket(project, wsCert)
+	return err
 }
 
 func (m HostingManager) Stop(ctx context.Context) error {
@@ -143,7 +169,7 @@ func (m HostingManager) requiredPHPRuntimes(projects []state.Project) ([]state.P
 	seen := map[string]bool{}
 	var out []state.PHPRuntime
 	for _, project := range projects {
-		if !project.Enabled || project.IsRust() {
+		if !project.Enabled || project.IsManagedHTTP() {
 			continue
 		}
 		requested := project.PHPVersion

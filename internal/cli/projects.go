@@ -14,13 +14,13 @@ import (
 	"herdlite/internal/nginx"
 	"herdlite/internal/postgres"
 	"herdlite/internal/queue"
-	"herdlite/internal/rustsite"
+	"herdlite/internal/runtimes"
 	"herdlite/internal/state"
 )
 
 func runLink(a *app.App, args []string) int {
 	if hasHelp(args) {
-		fmt.Fprintln(a.Out, "Usage: herdlite link [--p <path|name|domain>] [--n <name>] [--d <domain>] [--php <version> | --rust] [--replace-database] [--ws] [--ws-port <port>]")
+		fmt.Fprintln(a.Out, "Usage: herdlite site link [--p <path|name|domain>] [--n <name>] [--d <domain>] [--runtime php|rust|go] [--php <version>] [--replace-database] [--ws] [--ws-port <port>]")
 		return 0
 	}
 
@@ -31,7 +31,8 @@ func runLink(a *app.App, args []string) int {
 	}
 
 	requestedPHP := ""
-	forceRust, replaceDatabase := false, false
+	var mode runtimes.ID
+	replaceDatabase := false
 	opts := state.ProjectOptions{}
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -56,8 +57,25 @@ func runLink(a *app.App, args []string) int {
 			}
 			requestedPHP = args[i+1]
 			i++
-		case "--rust":
-			forceRust = true
+		case "--rust", "--go", "--runtime":
+			if mode != "" {
+				fmt.Fprintln(a.Err, "link: specify only one runtime")
+				return 1
+			}
+			name := strings.TrimPrefix(args[i], "--")
+			if name == "runtime" {
+				i++
+				if i >= len(args) {
+					fmt.Fprintln(a.Err, "link: --runtime requires php, rust, or go")
+					return 1
+				}
+				name = args[i]
+			}
+			mode, err = runtimes.Parse(name)
+			if err != nil {
+				fmt.Fprintf(a.Err, "link: %v\n", err)
+				return 1
+			}
 		case "--replace-database":
 			replaceDatabase = true
 		case "--ws":
@@ -86,15 +104,12 @@ func runLink(a *app.App, args []string) int {
 		return 1
 	}
 
-	mode := ""
-	if forceRust {
-		if requestedPHP != "" {
-			fmt.Fprintln(a.Err, "link: --rust and --php cannot be combined")
+	if requestedPHP != "" {
+		if mode != "" && mode != runtimes.PHP {
+			fmt.Fprintln(a.Err, "link: --php requires the PHP runtime")
 			return 1
 		}
-		mode = "rust"
-	} else if requestedPHP != "" {
-		mode = "php"
+		mode = runtimes.PHP
 	}
 	projectPath, existingProject, err := resolveLinkPath(a, selector, mode)
 	if err != nil {
@@ -110,23 +125,36 @@ func runLink(a *app.App, args []string) int {
 		}
 	}
 	oldProject := existingProject
-	isRust := forceRust || (existingProject != nil && existingProject.IsRust())
-	if existingProject == nil && mode == "" {
-		isRust = rustsite.Detect(projectPath)
-	}
-	if isRust {
-		if requestedPHP != "" || opts.WebsocketEnabled {
-			fmt.Fprintln(a.Err, "link: --php and --ws are not supported for Rust sites")
+	if mode == "" {
+		if existingProject != nil {
+			mode = existingProject.Runtime
+		} else {
+			mode, err = detectRuntime(projectPath)
+		}
+		if err != nil {
+			fmt.Fprintf(a.Err, "link: %v\n", err)
 			return 1
 		}
-		if err := linkRust(a, projectPath, oldProject, opts, replaceDatabase); err != nil {
+	}
+	driver, ok := runtimes.Lookup(mode)
+	if !ok {
+		fmt.Fprintln(a.Err, "link: unsupported runtime")
+		return 1
+	}
+	opts.Runtime = mode
+	if driver.Transport == runtimes.ManagedHTTP {
+		if requestedPHP != "" || opts.WebsocketEnabled {
+			fmt.Fprintln(a.Err, "link: --php and --ws are not supported for managed HTTP sites")
+			return 1
+		}
+		if err := linkManaged(a, projectPath, oldProject, opts, replaceDatabase); err != nil {
 			fmt.Fprintf(a.Err, "link: %v\n", err)
 			return 1
 		}
 		return runDNSSyncWithSudo(a)
 	}
 	if replaceDatabase {
-		fmt.Fprintln(a.Err, "link: --replace-database is for Laravel Rust sites")
+		fmt.Fprintln(a.Err, "link: --replace-database is for managed HTTP sites")
 		return 1
 	}
 
@@ -310,8 +338,9 @@ func runList(a *app.App, args []string) int {
 	fmt.Fprintln(w, "NAME\tDOMAIN\tRUNTIME\tWS\tPATH")
 	for _, project := range projects {
 		runtime := "-"
-		if project.IsRust() {
-			runtime = "Rust"
+		if project.IsManagedHTTP() {
+			d, _ := runtimes.Lookup(project.Runtime)
+			runtime = d.Label
 		} else if project.PHPVersion != "" {
 			runtime = "PHP " + project.PHPVersion
 		}
@@ -347,7 +376,7 @@ func runUnlink(a *app.App, args []string) int {
 		return 1
 	}
 
-	if !project.IsRust() {
+	if !project.IsManagedHTTP() {
 		if _, err := (queue.Manager{Paths: a.Paths, Store: a.Store, Out: a.Out}).Stop(project); err != nil {
 			fmt.Fprintf(a.Err, "unlink: stop queue worker: %v\n", err)
 			return 1
