@@ -20,6 +20,7 @@ import (
 )
 
 const StatusPath = "/.herdlite/rust-status"
+const lastGoodParam = "__herdlite_last_good"
 
 func Listen(path string) (*net.UnixListener, error) {
 	dir := filepath.Dir(path)
@@ -122,8 +123,52 @@ func (s *Supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if navigation {
+		// A refresh immediately after a save should not sneak past the watcher.
+		// Check file metadata only; Cargo never runs in the request handler.
+		ack := make(chan struct{})
+		select {
+		case p.checkSource <- ack:
+			select {
+			case <-ack:
+			case <-r.Context().Done():
+				return
+			}
+		case <-p.offline:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	status := p.buildState.Load()
+	useLastGood := navigation && r.URL.Query().Get(lastGoodParam) == "1"
+	if status == buildQueued {
+		w.Header().Set("X-HerdLite-Rust-Build", "rebuilding")
+	} else if status == buildFailed {
+		w.Header().Set("X-HerdLite-Rust-Build", "last-working-build")
+	}
+	if navigation && !useLastGood && status != buildReady {
+		lastGood := *r.URL
+		lastGood.Scheme, lastGood.Host = "https", project.Domain
+		query := lastGood.Query()
+		query.Set(lastGoodParam, "1")
+		lastGood.RawQuery = query.Encode()
+		s.renderSplash(w, project, status == buildFailed, true, lastGood.String())
+		return
+	}
+	if useLastGood {
+		query := r.URL.Query()
+		query.Del(lastGoodParam)
+		r.URL.RawQuery = query.Encode()
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	backend, releaseBackend := p.useBackend()
+	if backend == nil {
+		http.Error(w, "Rust site is stopping. Try again shortly.", http.StatusServiceUnavailable)
+		return
+	}
+	defer releaseBackend()
 
-	target := &url.URL{Scheme: "http", Host: p.result.address}
+	target := &url.URL{Scheme: "http", Host: backend.address}
 	proxy := &httputil.ReverseProxy{
 		Transport:     appTransport,
 		FlushInterval: -1,
@@ -190,8 +235,11 @@ func (s *Supervisor) serveStatus(w http.ResponseWriter, r *http.Request, project
 	}
 	select {
 	case <-p.ready:
-		if p.result.err != nil {
+		status := p.buildState.Load()
+		if p.result.err != nil || status == buildFailed {
 			w.WriteHeader(http.StatusServiceUnavailable)
+		} else if status == buildQueued {
+			w.WriteHeader(http.StatusAccepted)
 		} else {
 			w.WriteHeader(http.StatusNoContent)
 		}
@@ -206,9 +254,11 @@ const waiting = document.querySelector("#waiting");
 const failure = document.querySelector("#failure");
 const retry = document.querySelector("button");
 function fail() {
-  title.textContent = "Site did not start";
+  title.textContent = title.dataset.failure;
   waiting.hidden = true;
   failure.hidden = false;
+  const lastGood = document.querySelector("#last-good");
+  if (lastGood) lastGood.hidden = false;
 }
 retry.addEventListener("click", () => { retry.disabled = true; setTimeout(() => location.reload(), 1050); });
 async function poll() {
@@ -236,25 +286,30 @@ code { overflow-wrap: anywhere; }
 button { font: inherit; padding: .45rem .8rem; cursor: pointer; }
 </style>
 <main><small>HerdLite · Laravel Rust</small>
-<h1>{{if .Failed}}Site did not start{{else}}Starting {{.Domain}}…{{end}}</h1>
+<h1 data-failure="{{if .Rebuild}}Rust rebuild failed{{else}}Site did not start{{end}}">{{if .Failed}}{{if .Rebuild}}Rust rebuild failed{{else}}Site did not start{{end}}{{else if .Rebuild}}Rebuilding {{.Domain}}…{{else}}Starting {{.Domain}}…{{end}}</h1>
 <p id="waiting" aria-live="polite" {{if .Failed}}hidden{{end}}>This page will open automatically when the app is ready.</p>
 <div id="failure" aria-live="polite" {{if not .Failed}}hidden{{end}}>
 <p>Check the Rust log at <code>{{.Log}}</code>{{if .ViteLog}} or the frontend log at <code>{{.ViteLog}}</code>{{end}} for details.</p>
 <button type="button">Retry</button>
 </div>
+{{if .LastGood}}<p id="last-good" {{if not .Failed}}hidden{{end}}><a href="{{.LastGood}}">Open the last working build</a></p>{{end}}
 <noscript><p>Reload this page to try again.</p></noscript>
 </main><script>` + splashScript + `</script></html>`))
 
 var splashScriptHash = sha256.Sum256([]byte(splashScript))
 
 func (s *Supervisor) showSplash(w http.ResponseWriter, project state.Project, failed bool) {
+	s.renderSplash(w, project, failed, false, "")
+}
+
+func (s *Supervisor) renderSplash(w http.ResponseWriter, project state.Project, failed, rebuild bool, lastGood string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'sha256-"+base64.StdEncoding.EncodeToString(splashScriptHash[:])+"'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_ = splashTemplate.Execute(w, struct {
-		Domain, Log, ViteLog string
-		Failed               bool
-	}{project.Domain, s.logPath(project), s.viteLogPath(project), failed})
+		Domain, Log, ViteLog, LastGood string
+		Failed, Rebuild                bool
+	}{project.Domain, s.logPath(project), s.viteLogPath(project), lastGood, failed, rebuild})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -40,6 +41,10 @@ func testServer() int {
 	}
 	fmt.Fprintln(f, os.Getpid())
 	f.Close()
+	if filepath.Base(os.Args[0]) == "bad-server" {
+		fmt.Fprintln(os.Stderr, "replacement failed to boot")
+		return 4
+	}
 	if _, err := os.Stat("fail"); err == nil {
 		fmt.Fprintln(os.Stderr, "intentional boot error")
 		return 4
@@ -55,6 +60,10 @@ func testServer() int {
 	}
 	fmt.Fprintf(os.Stderr, "Server running at `http://%s`. Press Ctrl+C to stop.\n", server.Addr())
 	err = http.Serve(server, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/pid" {
+			fmt.Fprint(w, os.Getpid())
+			return
+		}
 		if r.URL.Path == "/stream" {
 			fmt.Fprintln(w, "connected")
 			w.(http.Flusher).Flush()
@@ -93,6 +102,9 @@ func supervisorFixture(t *testing.T) (*Supervisor, state.Project) {
 		t.Fatal(err)
 	}
 	s := NewSupervisor(context.Background(), store, paths.Paths{LogDir: dir})
+	s.build = func(_ context.Context, project state.Project, _ io.Writer) (string, error) {
+		return project.RustBinary, nil
+	}
 	s.startup = 4 * time.Second
 	t.Cleanup(s.Close)
 	return s, project

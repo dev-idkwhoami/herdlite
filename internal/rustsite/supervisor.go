@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"herdlite/internal/paths"
@@ -30,11 +31,12 @@ type Supervisor struct {
 	mu                    sync.Mutex
 	sites                 map[string]*instance
 	idle, splash, startup time.Duration
+	build                 func(context.Context, state.Project, io.Writer) (string, error)
+	watchInterval         time.Duration
 }
 
 type instance struct {
 	project              state.Project
-	artifact             os.FileInfo
 	envFile              os.FileInfo
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -43,11 +45,14 @@ type instance struct {
 	active               int
 	lastUsed             time.Time
 	finished             time.Time // guarded by supervisor mutex
+	buildState           atomic.Int32
+	backendMu            sync.Mutex
+	backend              *backendServer
+	checkSource          chan chan struct{}
 }
 
 type startupResult struct {
-	address string
-	err     error
+	err error
 }
 
 func NewSupervisor(ctx context.Context, store *state.Store, paths paths.Paths) *Supervisor {
@@ -55,6 +60,10 @@ func NewSupervisor(ctx context.Context, store *state.Store, paths paths.Paths) *
 	return &Supervisor{
 		store: store, paths: paths, ctx: ctx, cancel: cancel, sites: make(map[string]*instance),
 		idle: 5 * time.Minute, splash: 500 * time.Millisecond, startup: 15 * time.Second,
+		watchInterval: 500 * time.Millisecond,
+		build: func(ctx context.Context, project state.Project, out io.Writer) (string, error) {
+			return build(ctx, project.Path, out, &paths)
+		},
 	}
 }
 
@@ -105,11 +114,15 @@ func (p *instance) matches(project state.Project) bool {
 	if project.RustBinary != p.project.RustBinary || project.Path != p.project.Path || project.Name != p.project.Name {
 		return false
 	}
-	return sameFile(project.RustBinary, p.artifact) && sameFile(filepath.Join(project.Path, ".env"), p.envFile)
+	return sameFile(filepath.Join(project.Path, ".env"), p.envFile)
 }
 
 func sameFile(path string, previous os.FileInfo) bool {
 	info, _ := os.Stat(path)
+	return sameFileInfo(info, previous)
+}
+
+func sameFileInfo(info, previous os.FileInfo) bool {
 	if info == nil || previous == nil {
 		return info == nil && previous == nil
 	}
@@ -154,10 +167,9 @@ func (s *Supervisor) acquire(ctx context.Context, project state.Project) (*insta
 			}
 		}
 		if p == nil {
-			artifact, _ := os.Stat(project.RustBinary)
 			envFile, _ := os.Stat(filepath.Join(project.Path, ".env"))
 			runCtx, cancel := context.WithCancel(s.ctx)
-			p = &instance{project: project, artifact: artifact, envFile: envFile, ctx: runCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), offline: make(chan struct{}), lastUsed: time.Now()}
+			p = &instance{project: project, envFile: envFile, ctx: runCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), offline: make(chan struct{}), checkSource: make(chan chan struct{}), lastUsed: time.Now()}
 			s.sites[project.Domain] = p
 			go s.run(p)
 		}
@@ -192,12 +204,21 @@ func (s *Supervisor) run(p *instance) {
 	}
 	defer f.Close()
 	fmt.Fprintf(f, "\n[%s] Starting %s\n", time.Now().Format(time.RFC3339), p.project.Domain)
-	startup, cancelStartup := context.WithTimeout(p.ctx, s.startup)
-	defer cancelStartup()
 	failed := func(err error) {
 		fmt.Fprintln(f, err)
 		setResult(startupResult{err: err})
 	}
+	// Let Cargo check freshness on a cold visit. It also checks inputs outside
+	// the app, such as workspace dependencies, without work on warm requests.
+	buildCtx, cancelBuild := context.WithTimeout(p.ctx, buildTimeout)
+	binary, stamp, err := s.buildCurrent(buildCtx, p.project, f)
+	cancelBuild()
+	if err != nil {
+		failed(fmt.Errorf("Rust build: %w", err))
+		return
+	}
+	startup, cancelStartup := context.WithTimeout(p.ctx, s.startup)
+	defer cancelStartup()
 	vite, err := s.startVite(startup, p.project)
 	if err != nil {
 		failed(fmt.Errorf("start Vite: %w", err))
@@ -224,36 +245,35 @@ func (s *Supervisor) run(p *instance) {
 		go func() { defer close(done); vite.waitForExternalExit(ctx) }()
 	}
 
-	// Ask Laravel to bind port zero. Read the bound loopback address that it
-	// announces after boot, so there is no race to claim an ephemeral port.
-	output := &startupOutput{log: f, address: make(chan string, 1)}
-	cmd := exec.Command(p.project.RustBinary, "serve", "--host", "127.0.0.1", "--port", "0")
-	cmd.Dir, cmd.Stdout, cmd.Stderr = p.project.Path, f, output
-	cmd.Env = append(os.Environ(), "NO_COLOR=1", "CLICOLOR_FORCE=0")
 	if err := startup.Err(); err != nil {
 		failed(err)
 		return
 	}
-	backend, err := startManaged(cmd, s.paths)
+	backend, ready, err := s.spawnBackend(p.project, binary, f)
 	if err != nil {
 		failed(err)
 		return
 	}
-	defer backend.stop()
-	defer close(p.offline)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			close(p.offline)
+			backend.process.stop()
+		}
+	}()
 
-	var address string
-	for address == "" || viteReady != nil {
+	for ready != nil || viteReady != nil {
 		select {
-		case address = <-output.address:
+		case backend.address = <-ready:
+			ready = nil
 		case err := <-viteReady:
 			if err != nil {
 				failed(err)
 				return
 			}
 			viteReady = nil
-		case <-backend.done:
-			failed(fmt.Errorf("Rust server exited before the site was ready: %v", backend.err))
+		case <-backend.process.done:
+			failed(fmt.Errorf("Rust server exited before the site was ready: %v", backend.process.err))
 			return
 		case <-viteDone:
 			failed(viteExit())
@@ -264,15 +284,23 @@ func (s *Supervisor) run(p *instance) {
 		}
 	}
 	cancelStartup()
-	setResult(startupResult{address: address})
-	select {
-	case <-backend.done:
-		fmt.Fprintf(f, "Rust server exited: %v\n", backend.err)
-	case <-viteDone:
-		fmt.Fprintln(f, viteExit())
-	case <-p.ctx.Done():
-		fmt.Fprintln(f, "HerdLite stopped the site.")
+	p.swapBackend(backend)
+	setResult(startupResult{})
+	handedOff = true
+	s.watchBackend(p, backend, stamp, f, viteDone, viteExit)
+}
+
+func (s *Supervisor) spawnBackend(project state.Project, binary string, out *os.File) (*backendServer, <-chan string, error) {
+	// Laravel binds its own ephemeral port and announces it after boot.
+	output := &startupOutput{log: out, address: make(chan string, 1)}
+	cmd := exec.Command(binary, "serve", "--host", "127.0.0.1", "--port", "0")
+	cmd.Dir, cmd.Stdout, cmd.Stderr = project.Path, out, output
+	cmd.Env = append(os.Environ(), "NO_COLOR=1", "CLICOLOR_FORCE=0")
+	process, err := startManaged(cmd, s.paths)
+	if err != nil {
+		return nil, nil, err
 	}
+	return &backendServer{process: process, binary: binary, drained: make(chan struct{})}, output.address, nil
 }
 
 func (s *Supervisor) logPath(project state.Project) string {

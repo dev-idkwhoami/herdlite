@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"herdlite/internal/paths"
 )
 
 func writeFixture(t *testing.T, path, text string) {
@@ -96,7 +98,7 @@ edition = "2021"
 	if output, err := ambiguous.CombinedOutput(); err == nil || !strings.Contains(string(output), "is ambiguous") {
 		t.Fatalf("expected ambiguous package name, got %v: %s", err, output)
 	}
-	binary, err := Build(context.Background(), app, io.Discard)
+	binary, err := build(context.Background(), app, io.Discard, &paths.Paths{RuntimeDir: root})
 	if err != nil || binary != filepath.Join(target, "debug", "laravel-rust") {
 		t.Fatalf("build = %q, %v", binary, err)
 	}

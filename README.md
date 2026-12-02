@@ -275,8 +275,14 @@ from this HerdLite installation. Add `--all` to also stop the Rust and Vite
 processes it currently manages. Neither form unlinks sites or stops a manually
 started Vite.
 
-Run `herdlite rust rebuild` after changing Rust code. The next visit uses the new
-binary. HerdLite does not launch queue workers or Reverb. It forwards the
+While a site is awake, HerdLite batches Rust source and Cargo file changes and
+rebuilds in the background. It keeps the old server available until the new
+binary is listening. If a build fails, the browser shows the log location and
+offers to open the last working build. Vite stays running during a Rust rebuild.
+On a cold visit, Cargo checks for edits made while the site was asleep before
+the server starts. `herdlite rust rebuild` is also available for a manual build.
+
+HerdLite does not launch queue workers or Reverb. It forwards the
 original HTTPS request metadata. If your app relies on request-derived schemes
 or client IPs, configure Laravel to trust the local loopback proxy in its local
 development configuration. See the [Laravel Rust proxy documentation](https://laravel.com/rust/docs/deployment#behind-a-load-balancer).

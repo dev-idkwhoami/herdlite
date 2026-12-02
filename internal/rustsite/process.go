@@ -25,14 +25,9 @@ type managedProcess struct {
 }
 
 func startManaged(cmd *exec.Cmd, config paths.Paths) (*managedProcess, error) {
-	pid := os.Getpid()
-	owner, err := readProc(pid)
-	if err != nil {
-		return nil, fmt.Errorf("identify HerdLite process: %w", err)
+	if err := configureManaged(cmd, config); err != nil {
+		return nil, err
 	}
-	cmd.Env = append(cmd.Environ(), ownerPrefix(config)+fmt.Sprintf("%d:%s", pid, owner.started))
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setpgid: true}
-	cmd.WaitDelay = 500 * time.Millisecond
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -42,6 +37,18 @@ func startManaged(cmd *exec.Cmd, config paths.Paths) (*managedProcess, error) {
 		close(p.done)
 	}()
 	return p, nil
+}
+
+func configureManaged(cmd *exec.Cmd, config paths.Paths) error {
+	pid := os.Getpid()
+	owner, err := readProc(pid)
+	if err != nil {
+		return fmt.Errorf("identify HerdLite process: %w", err)
+	}
+	cmd.Env = append(cmd.Environ(), ownerPrefix(config)+fmt.Sprintf("%d:%s", pid, owner.started))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setpgid: true}
+	cmd.WaitDelay = 500 * time.Millisecond
+	return nil
 }
 
 func (p *managedProcess) stop() {

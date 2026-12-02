@@ -8,8 +8,10 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
+	"herdlite/internal/paths"
 )
 
 const crate = "laravel-rust"
@@ -109,12 +111,19 @@ func (p cargoPackage) binary() (string, error) {
 
 // Build lets Cargo select the output path (custom target directories and workspace layouts included).
 func Build(ctx context.Context, dir string, out io.Writer) (string, error) {
+	return build(ctx, dir, out, nil)
+}
+
+func build(ctx context.Context, dir string, out io.Writer, owner *paths.Paths) (string, error) {
 	cargo, err := exec.LookPath("cargo")
 	if err != nil {
 		return "", fmt.Errorf("Cargo is required to build Laravel Rust sites: %w", err)
 	}
 	metadata := exec.CommandContext(ctx, cargo, "metadata", "--no-deps", "--format-version", "1")
 	metadata.Dir, metadata.Stderr = dir, out
+	if err := manageBuildCommand(metadata, owner); err != nil {
+		return "", err
+	}
 	data, err := metadata.Output()
 	if err != nil {
 		return "", fmt.Errorf("cargo metadata: %w", err)
@@ -139,12 +148,18 @@ func Build(ctx context.Context, dir string, out io.Writer) (string, error) {
 		// The Laravel starter can share its name with the framework dependency.
 		cmd := exec.CommandContext(ctx, cargo, "build", "--package", pkg.ID, "--bin", bin, "--message-format=json-render-diagnostics")
 		cmd.Dir, cmd.Stderr = dir, out
+		if err := manageBuildCommand(cmd, owner); err != nil {
+			return "", err
+		}
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			return "", err
 		}
 		if err := cmd.Start(); err != nil {
 			return "", err
+		}
+		if owner != nil {
+			defer syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
 		binary, parseErr := buildArtifact(stdout, pkg.ID, bin)
 		if parseErr != nil {
@@ -162,6 +177,17 @@ func Build(ctx context.Context, dir string, out io.Writer) (string, error) {
 		return binary, nil
 	}
 	return "", fmt.Errorf("link the Laravel Rust package directory containing its own Cargo.toml")
+}
+
+func manageBuildCommand(cmd *exec.Cmd, owner *paths.Paths) error {
+	if owner == nil {
+		return nil
+	}
+	if err := configureManaged(cmd, *owner); err != nil {
+		return err
+	}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	return nil
 }
 
 func buildArtifact(stdout io.Reader, packageID, target string) (string, error) {
