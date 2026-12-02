@@ -241,6 +241,46 @@ herdlite purge --dry-run
 herdlite purge
 ```
 
+## Laravel Rust Sites
+
+HerdLite detects a Laravel Rust dependency in `Cargo.toml`. From the project root, run
+`herdlite link`, or use `herdlite link --rust` to select the Rust runtime explicitly.
+Cargo and the Rust toolchain required by the project must already be installed.
+
+Linking builds the development binary and provisions a HerdLite PostgreSQL database.
+It seeds a missing `.env` from `.env.example`, sets the HTTPS `APP_URL` and the local
+`DATABASE_URL`, and generates an `APP_KEY` only if no key exists. HerdLite asks before
+replacing existing custom database settings. Use `--replace-database` to confirm that
+replacement non-interactively. Apply migrations yourself when ready.
+
+```sh
+herdlite link
+cargo run -- migrate
+npm ci # if frontend dependencies are not already installed
+herdlite start
+herdlite open
+```
+
+HerdLite starts the compiled HTTP server when you first visit the site. If the
+project defines `dev:vite`, HerdLite also starts that script on a local port for
+frontend hot reload and waits for both servers. If startup takes more than half
+a second, a browser page waits and then reloads the original URL. API calls and
+form submissions do not receive that page. Startup logs are in `rust-<site>.log`
+and `vite-<site>.log` under the directory shown by `herdlite paths`.
+
+Managed processes stop after five minutes without a request to the site, when
+the site is unlinked, or when HerdLite stops. A dedicated Vite connection does
+not keep an idle site awake. `herdlite rust purge` cleans up orphaned processes
+from this HerdLite installation. Add `--all` to also stop the Rust and Vite
+processes it currently manages. Neither form unlinks sites or stops a manually
+started Vite.
+
+Run `herdlite rust rebuild` after changing Rust code. The next visit uses the new
+binary. HerdLite does not launch queue workers or Reverb. It forwards the
+original HTTPS request metadata. If your app relies on request-derived schemes
+or client IPs, configure Laravel to trust the local loopback proxy in its local
+development configuration. See the [Laravel Rust proxy documentation](https://laravel.com/rust/docs/deployment#behind-a-load-balancer).
+
 ## PHP Management
 
 List installed PHP runtimes:

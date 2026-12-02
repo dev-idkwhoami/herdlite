@@ -25,5 +25,10 @@ http {
 
     types_hash_max_size 4096;
 
+    map $http_upgrade $herdlite_connection_upgrade {
+        default upgrade;
+        '' close;
+    }
+
     include {{SITES_DIR}}/*.conf;
 }

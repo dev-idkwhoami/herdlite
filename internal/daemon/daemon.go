@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"herdlite/internal/debugui"
 	"herdlite/internal/mail"
 	"herdlite/internal/paths"
+	"herdlite/internal/rustsite"
 	"herdlite/internal/state"
 )
 
@@ -102,6 +104,34 @@ func (m Manager) Start(ctx context.Context) error {
 	return fmt.Errorf("daemon did not start; check %s", logPath)
 }
 
+// EnsureRustProxy also handles a daemon still running the pre-Rust executable.
+func (m Manager) EnsureRustProxy(ctx context.Context) error {
+	healthy := func() bool {
+		conn, err := net.DialTimeout("unix", rustsite.SocketPath(m.Paths), 200*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		conn.Close()
+		return true
+	}
+	wasRunning := m.Status().Running
+	if err := m.Start(ctx); err != nil {
+		return err
+	}
+	if !healthy() && wasRunning {
+		if err := m.Stop(); err != nil {
+			return err
+		}
+		if err := m.Start(ctx); err != nil {
+			return err
+		}
+	}
+	if !healthy() {
+		return fmt.Errorf("Rust proxy is unavailable; check %s", m.LogPath())
+	}
+	return nil
+}
+
 func (m Manager) Stop() error {
 	pid, err := readPID(m.PIDPath())
 	if err != nil {
@@ -117,7 +147,7 @@ func (m Manager) Stop() error {
 		}
 		return err
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(7 * time.Second)
 	for time.Now().Before(deadline) {
 		if !pidExists(pid) {
 			_ = os.Remove(m.PIDPath())
@@ -164,6 +194,24 @@ func (s Service) Run(ctx context.Context) error {
 	}
 	if s.Events == nil {
 		s.Events = NewEventHub()
+	}
+	rustSupervisor := rustsite.NewSupervisor(ctx, s.Store, s.Paths)
+	defer rustSupervisor.Close()
+	if listener, err := rustsite.Listen(rustsite.SocketPath(s.Paths)); err != nil {
+		// An unavailable Rust socket must not break the existing debug and mail services.
+		fmt.Fprintf(s.Out, "Rust proxy: %v\n", err)
+	} else {
+		server := &http.Server{Handler: rustSupervisor, ReadHeaderTimeout: 5 * time.Second}
+		defer server.Close()
+		go rustSupervisor.Watch()
+		go func() {
+			if _, err := rustsite.Purge(s.Paths, false); err != nil {
+				fmt.Fprintf(s.Out, "Rust process cleanup: %v\n", err)
+			}
+			if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+				fmt.Fprintf(s.Out, "Rust proxy: %v\n", err)
+			}
+		}()
 	}
 	return (mail.Service{
 		Paths:         s.Paths,

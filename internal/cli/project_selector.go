@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"herdlite/internal/app"
+	"herdlite/internal/rustsite"
 	"herdlite/internal/state"
 )
 
@@ -72,25 +73,17 @@ func resolveExistingProject(a *app.App, selector projectSelector) (state.Project
 	return project, nil
 }
 
-func resolveLinkPath(a *app.App, selector projectSelector) (string, *state.Project, error) {
+func resolveLinkPath(a *app.App, selector projectSelector, mode string) (string, *state.Project, error) {
 	if !selector.Provided {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return "", nil, err
 		}
-		root, err := laravelRoot(cwd)
-		if err != nil {
-			return "", nil, err
-		}
-		return root, nil, nil
+		return resolveLinkDirectory(a, cwd, mode)
 	}
 
 	if isPathSelector(selector.Value) {
-		root, err := laravelRoot(expandHome(selector.Value))
-		if err != nil {
-			return "", nil, err
-		}
-		return root, nil, nil
+		return resolveLinkDirectory(a, expandHome(selector.Value), mode)
 	}
 
 	project, found, err := a.Store.ProjectByNameOrDomain(selector.Value)
@@ -103,7 +96,21 @@ func resolveLinkPath(a *app.App, selector projectSelector) (string, *state.Proje
 	return project.Path, &project, nil
 }
 
-func laravelRoot(path string) (string, error) {
+func resolveLinkDirectory(a *app.App, dir, mode string) (string, *state.Project, error) {
+	root, rootErr := linkRoot(dir, mode)
+	if mode == "" {
+		project, found, err := a.Store.ProjectForWorkingDirectory(dir)
+		if err != nil && rootErr == nil {
+			return "", nil, err
+		}
+		if found && (rootErr != nil || len(project.Path) >= len(root)) {
+			return project.Path, &project, nil
+		}
+	}
+	return root, nil, rootErr
+}
+
+func linkRoot(path, mode string) (string, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
@@ -118,12 +125,24 @@ func laravelRoot(path string) (string, error) {
 
 	for {
 		publicIndex := filepath.Join(absPath, "public", "index.php")
-		if _, err := os.Stat(publicIndex); err == nil {
+		if mode != "rust" {
+			if _, err := os.Stat(publicIndex); err == nil {
+				return absPath, nil
+			}
+		}
+		if mode == "rust" {
+			if _, err := os.Stat(filepath.Join(absPath, "Cargo.toml")); err == nil {
+				return absPath, nil
+			}
+		} else if mode == "" && rustsite.Detect(absPath) {
 			return absPath, nil
 		}
 		parent := filepath.Dir(absPath)
 		if parent == absPath {
-			return "", fmt.Errorf("expected Laravel entrypoint public/index.php at or above %s", path)
+			if mode == "rust" {
+				return "", fmt.Errorf("expected Cargo.toml at or above %s", path)
+			}
+			return "", fmt.Errorf("expected Laravel public/index.php or a Laravel Rust Cargo.toml at or above %s", path)
 		}
 		absPath = parent
 	}

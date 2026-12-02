@@ -283,6 +283,10 @@ func runPHPUse(a *app.App, args []string) int {
 		return 1
 	}
 
+	if project.IsRust() {
+		fmt.Fprintln(a.Err, "php use: this project runs Laravel Rust")
+		return 1
+	}
 	project, err = a.Store.SetProjectPHPVersion(project.Name, runtime.Version)
 	if err != nil {
 		fmt.Fprintf(a.Err, "php use: %v\n", err)

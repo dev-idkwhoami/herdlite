@@ -14,12 +14,13 @@ import (
 	"herdlite/internal/nginx"
 	"herdlite/internal/postgres"
 	"herdlite/internal/queue"
+	"herdlite/internal/rustsite"
 	"herdlite/internal/state"
 )
 
 func runLink(a *app.App, args []string) int {
 	if hasHelp(args) {
-		fmt.Fprintln(a.Out, "Usage: herdlite link [--p <path|name|domain>] [--n <name>] [--d <domain>] [--php <version>] [--ws] [--ws-port <port>]")
+		fmt.Fprintln(a.Out, "Usage: herdlite link [--p <path|name|domain>] [--n <name>] [--d <domain>] [--php <version> | --rust] [--replace-database] [--ws] [--ws-port <port>]")
 		return 0
 	}
 
@@ -30,6 +31,7 @@ func runLink(a *app.App, args []string) int {
 	}
 
 	requestedPHP := ""
+	forceRust, replaceDatabase := false, false
 	opts := state.ProjectOptions{}
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -54,6 +56,10 @@ func runLink(a *app.App, args []string) int {
 			}
 			requestedPHP = args[i+1]
 			i++
+		case "--rust":
+			forceRust = true
+		case "--replace-database":
+			replaceDatabase = true
 		case "--ws":
 			opts.WebsocketEnabled = true
 		case "--ws-port":
@@ -80,7 +86,17 @@ func runLink(a *app.App, args []string) int {
 		return 1
 	}
 
-	projectPath, existingProject, err := resolveLinkPath(a, selector)
+	mode := ""
+	if forceRust {
+		if requestedPHP != "" {
+			fmt.Fprintln(a.Err, "link: --rust and --php cannot be combined")
+			return 1
+		}
+		mode = "rust"
+	} else if requestedPHP != "" {
+		mode = "php"
+	}
+	projectPath, existingProject, err := resolveLinkPath(a, selector, mode)
 	if err != nil {
 		fmt.Fprintf(a.Err, "link: %v\n", err)
 		return 1
@@ -94,6 +110,25 @@ func runLink(a *app.App, args []string) int {
 		}
 	}
 	oldProject := existingProject
+	isRust := forceRust || (existingProject != nil && existingProject.IsRust())
+	if existingProject == nil && mode == "" {
+		isRust = rustsite.Detect(projectPath)
+	}
+	if isRust {
+		if requestedPHP != "" || opts.WebsocketEnabled {
+			fmt.Fprintln(a.Err, "link: --php and --ws are not supported for Rust sites")
+			return 1
+		}
+		if err := linkRust(a, projectPath, oldProject, opts, replaceDatabase); err != nil {
+			fmt.Fprintf(a.Err, "link: %v\n", err)
+			return 1
+		}
+		return runDNSSyncWithSudo(a)
+	}
+	if replaceDatabase {
+		fmt.Fprintln(a.Err, "link: --replace-database is for Laravel Rust sites")
+		return 1
+	}
 
 	runtime, err := resolveLinkPHPRuntime(a, existingProject, projectPath, requestedPHP)
 	if err != nil {
@@ -272,17 +307,19 @@ func runList(a *app.App, args []string) int {
 	}
 
 	w := tabwriter.NewWriter(a.Out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tDOMAIN\tPHP\tWS\tPATH")
+	fmt.Fprintln(w, "NAME\tDOMAIN\tRUNTIME\tWS\tPATH")
 	for _, project := range projects {
-		phpVersion := project.PHPVersion
-		if phpVersion == "" {
-			phpVersion = "-"
+		runtime := "-"
+		if project.IsRust() {
+			runtime = "Rust"
+		} else if project.PHPVersion != "" {
+			runtime = "PHP " + project.PHPVersion
 		}
 		ws := "-"
 		if project.Websocket.Enabled {
 			ws = project.Websocket.Domain
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", project.Name, project.Domain, phpVersion, ws, project.Path)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", project.Name, project.Domain, runtime, ws, project.Path)
 	}
 	w.Flush()
 	return 0
@@ -310,9 +347,11 @@ func runUnlink(a *app.App, args []string) int {
 		return 1
 	}
 
-	if _, err := (queue.Manager{Paths: a.Paths, Store: a.Store, Out: a.Out}).Stop(project); err != nil {
-		fmt.Fprintf(a.Err, "unlink: stop queue worker: %v\n", err)
-		return 1
+	if !project.IsRust() {
+		if _, err := (queue.Manager{Paths: a.Paths, Store: a.Store, Out: a.Out}).Stop(project); err != nil {
+			fmt.Fprintf(a.Err, "unlink: stop queue worker: %v\n", err)
+			return 1
+		}
 	}
 	nginxManager := nginx.Manager{Paths: a.Paths}
 	if err := nginxManager.RemoveSite(project); err != nil {

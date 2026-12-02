@@ -93,9 +93,15 @@ func allCommands() []command {
 		},
 		{
 			Name:        "link",
-			Usage:       "herdlite link [--p <path|name|domain>] [--php <version>] [--ws]",
+			Usage:       "herdlite link [--p <path|name|domain>] [--php <version> | --rust] [--ws]",
 			Description: "register a Laravel project",
 			Run:         runLink,
+		},
+		{
+			Name:        "rust",
+			Usage:       "herdlite rust <rebuild|purge>",
+			Description: "rebuild Laravel Rust sites or clean up their processes",
+			Run:         runRust,
 		},
 		{
 			Name:        "list",

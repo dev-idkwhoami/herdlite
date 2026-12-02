@@ -422,3 +422,44 @@ func laravelProject(t *testing.T, name string) string {
 	}
 	return projectPath
 }
+
+func TestRustProjectMigratesLegacySchemaAndIsNotAPHPProject(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "herdlite.db"))
+	legacy, err := store.AddProjectWithOptions(laravelProject(t, "legacy"), ProjectOptions{Name: "legacy", PHPVersion: "8.5.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce opening a database from before Rust support.
+	db, err := store.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("ALTER TABLE projects DROP COLUMN rust_binary"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	rust := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rust, "Cargo.toml"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(rust, "server")
+	project, err := store.AddProjectWithOptions(rust, ProjectOptions{Name: "rust", RustBinary: binary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, ok, err := store.RustProjectByDomain(project.Domain)
+	if err != nil || !ok || persisted.RustBinary != binary || persisted.PHPVersion != "" {
+		t.Fatalf("rust project not persisted: %+v %v %v", persisted, ok, err)
+	}
+	persisted, ok, err = store.ProjectByPath(legacy.Path)
+	if err != nil || !ok || persisted.IsRust() || persisted.PHPVersion != legacy.PHPVersion {
+		t.Fatalf("legacy project changed: %+v %v %v", persisted, ok, err)
+	}
+	if _, err := store.SetProjectPHPVersion(project.Name, "8.5"); err == nil {
+		t.Fatal("PHP runtime must not be assigned to Rust site")
+	}
+	if _, err := store.AddProjectWithOptions(laravelProject(t, "different"), ProjectOptions{Name: project.Name, PHPVersion: "8.5"}); err == nil {
+		t.Fatal("a PHP link must not replace a Rust site")
+	}
+}

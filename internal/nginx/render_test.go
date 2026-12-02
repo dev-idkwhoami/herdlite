@@ -162,3 +162,30 @@ func TestWriteDebugSiteConfig(t *testing.T) {
 		t.Fatalf("expected websocket upgrade proxy headers, got:\n%s", content)
 	}
 }
+
+func TestWriteRustSiteConfig(t *testing.T) {
+	root := t.TempDir()
+	m := Manager{Paths: paths.Paths{RuntimeDir: root, NginxSitesDir: filepath.Join(root, "sites")}}
+	project := state.Project{Name: "rust", Domain: "rust.test", RustBinary: "/tmp/compiled"}
+	cert := certs.SiteCert{CertPath: "/tmp/example.crt", KeyPath: "/tmp/example.key"}
+	path, err := m.WriteRustSite(project, cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"server_name rust.test;", "http://unix:" + filepath.Join(root, "rust-proxy", "http.sock") + ":", "X-Forwarded-Proto https;", "proxy_next_upstream off;"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("missing %q in %s", want, data)
+		}
+	}
+	if strings.Contains(string(data), "fastcgi_pass") || strings.Contains(string(data), "index.php") {
+		t.Fatal("Rust site must not render PHP directives")
+	}
+	project.Domain = "bad.test; include /tmp/other.conf"
+	if _, err := m.WriteRustSite(project, cert); err == nil {
+		t.Fatal("invalid domain was accepted")
+	}
+}

@@ -41,6 +41,9 @@ func (m Manager) Statuses() ([]WorkerStatus, error) {
 	}
 	out := make([]WorkerStatus, 0, len(projects))
 	for _, project := range projects {
+		if project.IsRust() {
+			continue
+		}
 		status := m.status(project)
 		out = append(out, status)
 	}
@@ -53,6 +56,9 @@ func (m Manager) Status(project state.Project) WorkerStatus {
 
 func (m Manager) Start(ctx context.Context, project state.Project) (WorkerStatus, error) {
 	status := m.status(project)
+	if project.IsRust() {
+		return status, fmt.Errorf("HerdLite does not manage queue workers for Rust sites")
+	}
 	if status.Running {
 		return status, nil
 	}

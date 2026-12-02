@@ -9,7 +9,7 @@ import (
 
 func runEnv(a *app.App, args []string) int {
 	if len(args) == 0 || hasHelp(args) {
-		fmt.Fprintln(a.Out, "Usage: herdlite env apply [--p <path|name|domain>] [--database] [--mail] [--ws] [--all]")
+		fmt.Fprintln(a.Out, "Usage: herdlite env apply [--p <path|name|domain>] [--database] [--mail] [--ws] [--all] [--replace-database]")
 		return codeForUsage(args, 1)
 	}
 	switch args[0] {
@@ -23,7 +23,7 @@ func runEnv(a *app.App, args []string) int {
 
 func runEnvApply(a *app.App, args []string) int {
 	if hasHelp(args) {
-		fmt.Fprintln(a.Out, "Usage: herdlite env apply [--p <path|name|domain>] [--database] [--mail] [--ws] [--all]")
+		fmt.Fprintln(a.Out, "Usage: herdlite env apply [--p <path|name|domain>] [--database] [--mail] [--ws] [--all] [--replace-database]")
 		return 0
 	}
 	selector, args, err := splitProjectSelector(args)
@@ -34,16 +34,22 @@ func runEnvApply(a *app.App, args []string) int {
 	applyDatabase := false
 	applyMail := false
 	applyWebsocket := false
+	replaceDatabase := false
+	rustUnsupportedOption := false
 	explicit := false
 	for _, arg := range args {
 		switch arg {
+		case "--replace-database":
+			replaceDatabase = true
 		case "--database":
 			applyDatabase = true
 			explicit = true
 		case "--mail":
+			rustUnsupportedOption = true
 			applyMail = true
 			explicit = true
 		case "--ws":
+			rustUnsupportedOption = true
 			applyWebsocket = true
 			explicit = true
 		case "--all":
@@ -67,6 +73,31 @@ func runEnvApply(a *app.App, args []string) int {
 		return 1
 	}
 
+	if project.IsRust() {
+		if rustUnsupportedOption {
+			fmt.Fprintln(a.Err, "env apply: mail and WebSocket setup are not managed for Rust sites")
+			return 1
+		}
+		database := ""
+		if applyDatabase {
+			database = projectDatabaseName(project)
+		}
+		plan, err := rustEnvPlan(a, project, database, replaceDatabase)
+		if err == nil {
+			err = plan.Apply()
+		}
+		if err != nil {
+			fmt.Fprintf(a.Err, "env apply: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(a.Out, "Updated %s/.env\n", project.Path)
+		return 0
+	}
+
+	if replaceDatabase {
+		fmt.Fprintln(a.Err, "env apply: --replace-database is for Laravel Rust sites")
+		return 1
+	}
 	values := laravel.AppEnv(project.Domain)
 	if applyDatabase {
 		mergeEnv(values, laravel.DatabaseEnv(projectDatabaseName(project)))

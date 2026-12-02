@@ -59,6 +59,16 @@ func (m HostingManager) Start(ctx context.Context) error {
 			}
 			continue
 		}
+		if project.IsRust() {
+			cert, err := (certs.Manager{Paths: m.Paths}).EnsureSite(project.Domain)
+			if err != nil {
+				return fmt.Errorf("ensure certificate for %s: %w", project.Domain, err)
+			}
+			if _, err := nginxManager.WriteRustSite(project, cert); err != nil {
+				return fmt.Errorf("render nginx Rust site for %s: %w", project.Name, err)
+			}
+			continue
+		}
 		runtime, found, err := m.Store.PHPRuntimeForRequest(project.PHPVersion)
 		if err != nil {
 			return err
@@ -91,7 +101,16 @@ func (m HostingManager) Start(ctx context.Context) error {
 	if err := m.startOrReloadNginx(ctx); err != nil {
 		return err
 	}
-	if err := (daemon.Manager{Paths: m.Paths, Store: m.Store, Out: m.Out}).Start(ctx); err != nil {
+	daemonManager := daemon.Manager{Paths: m.Paths, Store: m.Store, Out: m.Out}
+	for _, project := range projects {
+		if project.Enabled && project.IsRust() {
+			if err := daemonManager.EnsureRustProxy(ctx); err != nil {
+				return fmt.Errorf("start Rust proxy: %w", err)
+			}
+			return nil
+		}
+	}
+	if err := daemonManager.Start(ctx); err != nil {
 		return fmt.Errorf("start daemon: %w", err)
 	}
 	return nil
@@ -124,7 +143,7 @@ func (m HostingManager) requiredPHPRuntimes(projects []state.Project) ([]state.P
 	seen := map[string]bool{}
 	var out []state.PHPRuntime
 	for _, project := range projects {
-		if !project.Enabled {
+		if !project.Enabled || project.IsRust() {
 			continue
 		}
 		requested := project.PHPVersion
